@@ -2,7 +2,10 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, SetThreadPriority, TerminateProcess, THREAD_PRIORITY_HIGHEST};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    SetThreadPriority, TerminateProcess, THREAD_PRIORITY_HIGHEST,
+};
 use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use std::sync::atomic::{AtomicU32, AtomicIsize, AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -12,9 +15,12 @@ use tauri::{AppHandle, Emitter};
 
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static GUARDIAN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static WAS_BLOCKED: AtomicBool = AtomicBool::new(false);
+static ZENIT_PID: AtomicU32 = AtomicU32::new(0);
 static OLD_MAIN_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
+
+const WM_APP_EMERGENCY_EXIT: u32 = WM_APP + 1;
+const WM_APP_EMERGENCY_RESTART: u32 = WM_APP + 2;
 
 pub fn set_app_handle(handle: AppHandle) {
     if let Ok(mut guard) = APP_HANDLE.lock() {
@@ -91,16 +97,6 @@ unsafe extern "system" fn main_wndproc_subclass(
     CallWindowProcW(old_proc_fn, hwnd, msg, wparam, lparam)
 }
 
-// Seguimiento granular de teclas modificadoras por evento (Rastreo de v1.9.2)
-static LWIN_DOWN: AtomicBool = AtomicBool::new(false);
-static RWIN_DOWN: AtomicBool = AtomicBool::new(false);
-static LCTRL_DOWN: AtomicBool = AtomicBool::new(false);
-static RCTRL_DOWN: AtomicBool = AtomicBool::new(false);
-static LSHIFT_DOWN: AtomicBool = AtomicBool::new(false);
-static RSHIFT_DOWN: AtomicBool = AtomicBool::new(false);
-static LALT_DOWN: AtomicBool = AtomicBool::new(false);
-static RALT_DOWN: AtomicBool = AtomicBool::new(false);
-
 // RegisterHotKey IDs
 const HOTKEY_ID_Z: i32 = 1001;
 const HOTKEY_ID_R: i32 = 1002;
@@ -117,12 +113,16 @@ pub fn start_keyboard_guardian() {
         return;
     }
 
+    unsafe {
+        ZENIT_PID.store(GetCurrentProcessId(), Ordering::SeqCst);
+    }
+
     std::thread::spawn(|| {
         unsafe {
             // Elevar la prioridad del hilo al nivel MÁXIMO para evitar lag o micro-congelamientos
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
-            // Almacenar el ID del hilo para poder enviar WM_QUIT desde stop_keyboard_guardian
+            // Almacenar el ID del hilo para poder enviar WM_QUIT o atajos de emergencia desde el hook sin locks
             GUARDIAN_THREAD_ID.store(
                 GetCurrentThreadId(),
                 Ordering::SeqCst,
@@ -133,7 +133,7 @@ pub fn start_keyboard_guardian() {
 
             if hook != 0 {
                 HOOK_HANDLE.store(hook, Ordering::SeqCst);
-                info!("[Guardian] Hook de teclado WH_KEYBOARD_LL registrado exitosamente con prioridad alta.");
+                info!("[Guardian] Hook de teclado WH_KEYBOARD_LL registrado exitosamente (stateless/lock-free).");
             } else {
                 error!("[Guardian] Error {}: fallo al registrar hook de teclado.", GetLastError());
             }
@@ -180,6 +180,16 @@ pub fn start_keyboard_guardian() {
                             }
                         }
                     }
+                } else if msg.message == WM_APP_EMERGENCY_EXIT {
+                    info!("[Guardian Hook Backup] Atajo de emergencia Ctrl+Alt+Shift+Z recibido. Terminando proceso inmediatamente...");
+                    TerminateProcess(GetCurrentProcess(), 0);
+                } else if msg.message == WM_APP_EMERGENCY_RESTART {
+                    info!("[Guardian Hook Backup] Atajo de reinicio Ctrl+Alt+Shift+R recibido. Reiniciando aplicación...");
+                    if let Ok(guard) = APP_HANDLE.lock() {
+                        if let Some(ref handle) = *guard {
+                            crate::commands::window::do_restart(handle);
+                        }
+                    }
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -195,7 +205,7 @@ pub fn start_keyboard_guardian() {
 pub fn stop_keyboard_guardian() {
     let hook = HOOK_HANDLE.swap(0, Ordering::SeqCst);
     if hook != 0 {
-        unsafe { 
+        unsafe {
             UnhookWindowsHookEx(hook);
             UnregisterHotKey(0, HOTKEY_ID_Z);
             UnregisterHotKey(0, HOTKEY_ID_R);
@@ -209,6 +219,68 @@ pub fn stop_keyboard_guardian() {
     }
 }
 
+/// Decisión pura y determinista de bloqueo de atajos en `WM_KEYDOWN` / `WM_SYSKEYDOWN`.
+/// Garantías anti-bloqueo de teclado:
+/// - Nunca bloquea teclas de escritura normal, ni `AltGr` (teclado español/latinoamericano).
+/// - Nunca bloquea `Ctrl+C/V/X` ni `Ctrl+Shift+Esc` (Administrador de Tareas).
+/// - Fuera de Zenit ("Prueba esta PC"), solo bloquea `Win+L/I/X` para evitar bloqueo de sesión/configuración.
+/// - Dentro de Zenit, bloquea además cierre/menú/DevTools (`Alt+F4`, `Alt+Space`, `F12`, `Ctrl+Shift+I/J/C/K`, etc.).
+#[inline]
+fn should_block_keydown(
+    key: u16,
+    is_zenit_fg: bool,
+    win: bool,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    alt_physical: bool,
+    is_altgr: bool,
+) -> bool {
+    // Nunca bloquear teclas modificadoras en sí mismas (evita desincronizar el estado físico de Windows)
+    if matches!(
+        key,
+        VK_LWIN | VK_RWIN | VK_LCONTROL | VK_RCONTROL | VK_CONTROL | VK_LSHIFT | VK_RSHIFT | VK_SHIFT | VK_LMENU | VK_RMENU | VK_MENU
+    ) {
+        return false;
+    }
+
+    // Permitir siempre AltGr en teclados Español / Latinoamericano (@, \, |, {, }, [, ], ~)
+    if is_altgr && !win && !shift {
+        return false;
+    }
+
+    // Bypass siempre permitido: Administrador de Tareas y Copiar/Pegar/Cortar
+    if ctrl && shift && key == VK_ESCAPE {
+        return false;
+    }
+    if ctrl && !shift && !win && !alt && matches!(key, VK_C | VK_V | VK_X) {
+        return false;
+    }
+
+    // 1. Protección global del SO (aplica incluso en "Prueba esta PC"):
+    // Evita bloquear la sesión (Win+L), abrir Configuración (Win+I) o Menú técnico (Win+X)
+    if win && matches!(key, VK_L | VK_I | VK_X) {
+        return true;
+    }
+
+    // 2. Protección específica de la ventana Zenit (solo cuando Zenit está en primer plano):
+    // En "Prueba esta PC" el usuario conserva Alt+F4, Alt+Space, F12, Ctrl+Shift+C, etc. en sus apps.
+    if !is_zenit_fg {
+        return false;
+    }
+
+    let is_dev_shortcut = (ctrl && shift && matches!(key, VK_I | VK_J | VK_C | VK_K)) || (key == VK_F12);
+
+    (alt && matches!(key, VK_ESCAPE | VK_F4))
+        || (alt_physical && key == VK_SPACE)
+        || (ctrl && ((key == VK_ESCAPE && !shift) || (win && key == VK_F4)))
+        || (key == VK_APPS)
+        || is_dev_shortcut
+}
+
+/// Hook de teclado de bajo nivel 100% stateless, lock-free y sin I/O/logging.
+/// REGLA DE ORO WIN32: Jamás bloquea `WM_KEYUP`/`WM_SYSKEYUP` ni eventos inyectados (`LLKHF_INJECTED`),
+/// evitando permanentemente teclas pegadas o fallos en teclados táctiles de Windows.
 unsafe extern "system" fn low_level_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     let current_hook = HOOK_HANDLE.load(Ordering::Relaxed);
 
@@ -216,131 +288,126 @@ unsafe extern "system" fn low_level_keyboard_proc(n_code: i32, w_param: WPARAM, 
         return CallNextHookEx(current_hook, n_code, w_param, l_param);
     }
 
-    let kbd_struct = *(l_param as *const KBDLLHOOKSTRUCT);
-    let key = kbd_struct.vkCode as u16; // Usar u16 para coincidir con las constantes VK_
     let event = w_param as u32;
-
     let is_down = event == WM_KEYDOWN || event == WM_SYSKEYDOWN;
-    let is_up = event == WM_KEYUP || event == WM_SYSKEYUP;
-    let is_sys = event == WM_SYSKEYDOWN || event == WM_SYSKEYUP;
 
-    // 1. Rastreo de modificadores por evento especificando lado izquierdo / derecho
-    match key {
-        VK_LWIN => LWIN_DOWN.store(is_down, Ordering::SeqCst),
-        VK_RWIN => RWIN_DOWN.store(is_down, Ordering::SeqCst),
-        VK_LCONTROL => LCTRL_DOWN.store(is_down, Ordering::SeqCst),
-        VK_RCONTROL => RCTRL_DOWN.store(is_down, Ordering::SeqCst),
-        VK_CONTROL => {
-            LCTRL_DOWN.store(is_down, Ordering::SeqCst);
-            RCTRL_DOWN.store(is_down, Ordering::SeqCst);
-        }
-        VK_LSHIFT => LSHIFT_DOWN.store(is_down, Ordering::SeqCst),
-        VK_RSHIFT => RSHIFT_DOWN.store(is_down, Ordering::SeqCst),
-        VK_SHIFT => {
-            LSHIFT_DOWN.store(is_down, Ordering::SeqCst);
-            RSHIFT_DOWN.store(is_down, Ordering::SeqCst);
-        }
-        VK_LMENU => LALT_DOWN.store(is_down, Ordering::SeqCst),
-        VK_RMENU => RALT_DOWN.store(is_down, Ordering::SeqCst),
-        VK_MENU => {
-            LALT_DOWN.store(is_down, Ordering::SeqCst);
-            RALT_DOWN.store(is_down, Ordering::SeqCst);
-        }
-        _ => {
-            // Auto-sanación de modificadores: si se perdió un WM_KEYUP previo (ej. gestos multitáctiles de trackpad,
-            // cambio de escritorio UAC/Win+L), sincronizar las banderas atómicas con el estado físico real del teclado.
-            if LWIN_DOWN.load(Ordering::Relaxed) && GetAsyncKeyState(VK_LWIN as i32) >= 0 {
-                LWIN_DOWN.store(false, Ordering::SeqCst);
-            }
-            if RWIN_DOWN.load(Ordering::Relaxed) && GetAsyncKeyState(VK_RWIN as i32) >= 0 {
-                RWIN_DOWN.store(false, Ordering::SeqCst);
-            }
-            if LCTRL_DOWN.load(Ordering::Relaxed) && GetAsyncKeyState(VK_LCONTROL as i32) >= 0 && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
-                LCTRL_DOWN.store(false, Ordering::SeqCst);
-            }
-            if RCTRL_DOWN.load(Ordering::Relaxed) && GetAsyncKeyState(VK_RCONTROL as i32) >= 0 && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
-                RCTRL_DOWN.store(false, Ordering::SeqCst);
-            }
-            if LSHIFT_DOWN.load(Ordering::Relaxed) && GetAsyncKeyState(VK_LSHIFT as i32) >= 0 && GetAsyncKeyState(VK_SHIFT as i32) >= 0 {
-                LSHIFT_DOWN.store(false, Ordering::SeqCst);
-            }
-            if RSHIFT_DOWN.load(Ordering::Relaxed) && GetAsyncKeyState(VK_RSHIFT as i32) >= 0 && GetAsyncKeyState(VK_SHIFT as i32) >= 0 {
-                RSHIFT_DOWN.store(false, Ordering::SeqCst);
-            }
-            let alt_hw = ((kbd_struct.flags & LLKHF_ALTDOWN) != 0) || is_sys;
-            if LALT_DOWN.load(Ordering::Relaxed) && !alt_hw && GetAsyncKeyState(VK_LMENU as i32) >= 0 && GetAsyncKeyState(VK_MENU as i32) >= 0 {
-                LALT_DOWN.store(false, Ordering::SeqCst);
-            }
-            if RALT_DOWN.load(Ordering::Relaxed) && !alt_hw && GetAsyncKeyState(VK_RMENU as i32) >= 0 && GetAsyncKeyState(VK_MENU as i32) >= 0 {
-                RALT_DOWN.store(false, Ordering::SeqCst);
-            }
-        }
+    // NUNCA bloquear WM_KEYUP / WM_SYSKEYUP: suprimir un KEYUP deja teclas pegadas en Windows
+    if !is_down {
+        return CallNextHookEx(current_hook, n_code, w_param, l_param);
     }
 
-    // Resetear el estado WAS_BLOCKED al soltar modificadores (sin suprimir KeyUp para no desincronizar el buffer de Windows)
-    if is_up && WAS_BLOCKED.load(Ordering::SeqCst) {
-        if matches!(key, VK_LMENU | VK_RMENU | VK_MENU | VK_LWIN | VK_RWIN | VK_LCONTROL | VK_RCONTROL) {
-            WAS_BLOCKED.store(false, Ordering::SeqCst);
-        }
+    let kbd_struct = *(l_param as *const KBDLLHOOKSTRUCT);
+
+    // Permitir siempre teclas inyectadas sintéticamente (teclado táctil de Windows, IME, nuestro VK_ESCAPE para Menú Inicio)
+    if (kbd_struct.flags & LLKHF_INJECTED) != 0 {
+        return CallNextHookEx(current_hook, n_code, w_param, l_param);
     }
 
-    if is_down || is_up {
-        let win = LWIN_DOWN.load(Ordering::SeqCst) || RWIN_DOWN.load(Ordering::SeqCst) || (GetAsyncKeyState(VK_LWIN as i32) < 0) || (GetAsyncKeyState(VK_RWIN as i32) < 0);
-        let ctrl = LCTRL_DOWN.load(Ordering::SeqCst) || RCTRL_DOWN.load(Ordering::SeqCst) || (GetAsyncKeyState(VK_LCONTROL as i32) < 0) || (GetAsyncKeyState(VK_RCONTROL as i32) < 0);
-        let shift = LSHIFT_DOWN.load(Ordering::SeqCst) || RSHIFT_DOWN.load(Ordering::SeqCst) || (GetAsyncKeyState(VK_LSHIFT as i32) < 0) || (GetAsyncKeyState(VK_RSHIFT as i32) < 0);
-        let alt = is_sys || LALT_DOWN.load(Ordering::SeqCst) || RALT_DOWN.load(Ordering::SeqCst) || (GetAsyncKeyState(VK_LMENU as i32) < 0) || (GetAsyncKeyState(VK_RMENU as i32) < 0) || ((kbd_struct.flags & LLKHF_ALTDOWN) != 0);
+    let key = kbd_struct.vkCode as u16;
+    let is_sys = event == WM_SYSKEYDOWN;
 
-        // 0. Atajos de Emergencia Nativa Nivel Kernel (Backup directo por si WM_HOTKEY se retrasa)
-        if ctrl && alt && shift {
-            if key == VK_Z {
-                if is_down {
-                    info!("[Guardian Kernel] Atajo de emergencia Ctrl+Alt+Shift+Z presionado. Terminando proceso inmediatamente...");
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                return 1;
+    // Leer únicamente el estado físico real del kernel (sin AtomicBool con estado que puedan quedar pegados)
+    let lwin = GetAsyncKeyState(VK_LWIN as i32) < 0;
+    let rwin = GetAsyncKeyState(VK_RWIN as i32) < 0;
+    let lctrl = GetAsyncKeyState(VK_LCONTROL as i32) < 0;
+    let rctrl = GetAsyncKeyState(VK_RCONTROL as i32) < 0;
+    let lshift = GetAsyncKeyState(VK_LSHIFT as i32) < 0;
+    let rshift = GetAsyncKeyState(VK_RSHIFT as i32) < 0;
+    let lalt = GetAsyncKeyState(VK_LMENU as i32) < 0;
+    let ralt = GetAsyncKeyState(VK_RMENU as i32) < 0;
+
+    let win = lwin || rwin;
+    let ctrl = lctrl || rctrl;
+    let shift = lshift || rshift;
+    let alt_physical = ((kbd_struct.flags & LLKHF_ALTDOWN) != 0) || is_sys;
+    let alt = alt_physical || lalt || ralt;
+    let is_altgr = lctrl && ralt && !rctrl && !lalt;
+
+    // 0. Respaldo lock-free de Atajos de Emergencia (Ctrl+Alt+Shift+Z / R) vía PostThreadMessageW
+    if ctrl && alt && shift {
+        if key == VK_Z {
+            let tid = GUARDIAN_THREAD_ID.load(Ordering::Relaxed);
+            if tid != 0 {
+                PostThreadMessageW(tid, WM_APP_EMERGENCY_EXIT, 0, 0);
             }
-            if key == 0x52 { // Tecla 'R' (VK_R)
-                if is_down {
-                    info!("[Guardian Kernel] Atajo de reinicio Ctrl+Alt+Shift+R presionado. Reiniciando aplicación...");
-                    if let Ok(guard) = APP_HANDLE.lock() {
-                        if let Some(ref handle) = *guard {
-                            crate::commands::window::do_restart(handle);
-                        }
-                    }
-                }
-                return 1;
-            }
+            return 1;
         }
-
-        // 1. Bypass para Admin y Task Manager (Ctrl+Shift+Esc, Copy, Paste, Cut)
-        if ctrl && shift && key == VK_ESCAPE {
-            // Permitir abrir Administrador de Tareas en emergencias
-            return CallNextHookEx(current_hook, n_code, w_param, l_param);
-        }
-
-        if ctrl && !win && !alt && (key == VK_C || key == VK_V || key == VK_X) {
-            return CallNextHookEx(current_hook, n_code, w_param, l_param);
-        }
-
-        // 2. Bloqueos consolidados (Evaluación independiente sin cortocircuito por orden)
-        let alt_physical = (kbd_struct.flags & LLKHF_ALTDOWN) != 0 || is_sys;
-        let is_dev_shortcut = (ctrl && shift && matches!(key, VK_I | VK_J | VK_C | VK_K)) || (key == VK_F12);
-        let should_block = (alt && matches!(key, VK_ESCAPE | VK_F4))
-            || (alt_physical && key == VK_SPACE)
-            || (win && key != VK_LWIN && key != VK_RWIN && matches!(key, VK_L | VK_I | VK_X))
-            || (ctrl && ((key == VK_ESCAPE && !shift) || (win && matches!(key, VK_F4))))
-            || (key == VK_APPS)
-            || is_dev_shortcut;
-
-        if should_block {
-            if is_down {
-                WAS_BLOCKED.store(true, Ordering::SeqCst);
-                info!("[Guardian] Bloqueando atajo bloqueado: key={:#X}, alt={}, win={}, ctrl={}", key, alt, win, ctrl);
+        if key == 0x52 { // VK_R
+            let tid = GUARDIAN_THREAD_ID.load(Ordering::Relaxed);
+            if tid != 0 {
+                PostThreadMessageW(tid, WM_APP_EMERGENCY_RESTART, 0, 0);
             }
             return 1;
         }
     }
 
+    // Determinar sin locks si la ventana activa pertenece al proceso Zenit
+    let fg_hwnd = GetForegroundWindow();
+    let mut fg_pid: u32 = 0;
+    if fg_hwnd != 0 {
+        GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+    }
+    let zenit_pid = ZENIT_PID.load(Ordering::Relaxed);
+    let is_zenit_fg = zenit_pid != 0 && fg_pid == zenit_pid;
+
+    if should_block_keydown(key, is_zenit_fg, win, ctrl, shift, alt, alt_physical, is_altgr) {
+        return 1;
+    }
+
     CallNextHookEx(current_hook, n_code, w_param, l_param)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normal_typing_never_blocked() {
+        let letters = [VK_L, VK_I, VK_X, VK_C, VK_J, VK_K, VK_Z, 0x52, VK_SPACE, VK_RETURN, VK_BACK];
+        for &k in &letters {
+            assert!(!should_block_keydown(k, true, false, false, false, false, false, false));
+            assert!(!should_block_keydown(k, false, false, false, false, false, false, false));
+            // Shift + letra (mayúsculas) jamás debe bloquearse
+            assert!(!should_block_keydown(k, true, false, false, true, false, false, false));
+            assert!(!should_block_keydown(k, false, false, false, true, false, false, false));
+        }
+    }
+
+    #[test]
+    fn test_altgr_spanish_keyboard_never_blocked() {
+        // AltGr = LCTRL + RALT simultáneos (para @, \, |, {, }, [, ], ~)
+        for &k in &[VK_Q, VK_2, VK_E, VK_L, VK_I, VK_X, VK_C, VK_J, VK_K, VK_SPACE] {
+            assert!(!should_block_keydown(k, true, false, true, false, true, true, true));
+            assert!(!should_block_keydown(k, false, false, true, false, true, true, true));
+        }
+    }
+
+    #[test]
+    fn test_kiosk_blocks_in_zenit_and_freed_in_try_pc() {
+        // Win+L / Win+I / Win+X bloqueados siempre (en Zenit y en Prueba esta PC)
+        for &k in &[VK_L, VK_I, VK_X] {
+            assert!(should_block_keydown(k, true, true, false, false, false, false, false));
+            assert!(should_block_keydown(k, false, true, false, false, false, false, false));
+        }
+
+        // Alt+F4, Alt+Space, F12, Ctrl+Shift+I/C bloqueados en Zenit pero libres en "Prueba esta PC"
+        assert!(should_block_keydown(VK_F4, true, false, false, false, true, true, false));
+        assert!(!should_block_keydown(VK_F4, false, false, false, false, true, true, false));
+
+        assert!(should_block_keydown(VK_SPACE, true, false, false, false, true, true, false));
+        assert!(!should_block_keydown(VK_SPACE, false, false, false, false, true, true, false));
+
+        assert!(should_block_keydown(VK_F12, true, false, false, false, false, false, false));
+        assert!(!should_block_keydown(VK_F12, false, false, false, false, false, false, false));
+
+        assert!(should_block_keydown(VK_C, true, false, true, true, false, false, false));
+        assert!(!should_block_keydown(VK_C, false, false, true, true, false, false, false));
+
+        // Copy/Paste/Cut y Task Manager siempre permitidos
+        assert!(!should_block_keydown(VK_C, true, false, true, false, false, false, false));
+        assert!(!should_block_keydown(VK_V, true, false, true, false, false, false, false));
+        assert!(!should_block_keydown(VK_X, true, false, true, false, false, false, false));
+        assert!(!should_block_keydown(VK_ESCAPE, true, false, true, true, false, false, false));
+    }
 }
 

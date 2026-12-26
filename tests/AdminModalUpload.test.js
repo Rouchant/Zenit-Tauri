@@ -16,7 +16,8 @@ vi.mock('../src/api/tauriApi', () => ({
     })),
     saveCustomVideo: vi.fn().mockResolvedValue('C:\\Videos\\test.mp4'),
     listCustomVideos: vi.fn().mockResolvedValue([]),
-  }
+  },
+  notify: vi.fn(),
 }));
 
 describe('Smoke Test - AdminModal Subida de Video (Anti-Doble Clic y Diálogo Único)', () => {
@@ -73,5 +74,44 @@ describe('Smoke Test - AdminModal Subida de Video (Anti-Doble Clic y Diálogo Ú
     // El botón debe re-habilitarse tras finalizar
     expect(uploadBtn.attributes('disabled')).toBeUndefined();
     expect(uploadBtn.text()).toContain('Subir Nuevo Video');
+  });
+
+  it('no debería permitir "Slot disponible" en Video Home ni vaciar el último slot activo de inactividad', async () => {
+    const store = useSpecsStore();
+    store.currentSpecs = {
+      brand: 'ASUS',
+      model: 'ZenBook',
+      customLandingVideoPath: '__GENERIC_LANDING__',
+      customVideoPaths: [
+        { name: 'Promo', path: '__GENERIC_PROMO__' },
+        { name: '', path: '' },
+        { name: '', path: '' }
+      ]
+    };
+
+    const wrapper = mount(AdminModal);
+    const visualTabBtn = wrapper.findAll('.tab-btn').find(b => b.text().includes('Visual'));
+    await visualTabBtn.trigger('click');
+
+    // Triggers en pestaña Visual: [0] Store, [1] Video Home, [2] Slot 1 (único activo), [3] Slot 2, [4] Slot 3
+    const triggers = wrapper.findAll('.zenit-dropdown-trigger');
+    expect(triggers.length).toBe(5);
+
+    // 1. Video Home NO debe ofrecer "Slot disponible"
+    await triggers[1].trigger('click');
+    const homeOptions = wrapper.findAll('.zenit-dropdown-option').map(o => o.text());
+    expect(homeOptions.some(t => t.includes('Slot disponible'))).toBe(false);
+    await triggers[1].trigger('click'); // cerrar
+
+    // 2. Slot 1 (único slot de inactividad activo) NO debe ofrecer "Slot disponible"
+    await triggers[2].trigger('click');
+    const slot1Options = wrapper.findAll('.zenit-dropdown-option').map(o => o.text());
+    expect(slot1Options.some(t => t.includes('Slot disponible'))).toBe(false);
+    await triggers[2].trigger('click'); // cerrar
+
+    // 3. Slot 2 (vacío) SÍ muestra "Slot disponible"
+    await triggers[3].trigger('click');
+    const slot2Options = wrapper.findAll('.zenit-dropdown-option').map(o => o.text());
+    expect(slot2Options.some(t => t.includes('Slot disponible'))).toBe(true);
   });
 });

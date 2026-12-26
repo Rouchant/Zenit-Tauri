@@ -146,8 +146,8 @@ pub async fn select_video<R: Runtime>(window: WebviewWindow<R>) -> Result<Option
 
             let current_pid = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
 
-            // Sondeo periódico mientras el selector esté abierto (hasta 2 minutos)
-            for _ in 0..1200 {
+            // Sondeo periódico mientras el selector esté abierto (hasta 5 minutos)
+            for _ in 0..3750 {
                 if cancel_watcher_clone.load(Ordering::SeqCst) {
                     break;
                 }
@@ -213,15 +213,13 @@ pub async fn save_custom_video(app: AppHandle, source_path: String, custom_name:
     let file_size = metadata.len();
     let original_name = src.file_name().unwrap_or_default().to_string_lossy();
 
-    // 1. Detección de Duplicados (Heurística: Nombre de archivo original y Tamaño)
+    // 1. Detección de Duplicados precisa (Tamaño idéntico + comparación de bloques de cabecera/pie)
     let meta = load_video_meta(&app);
     for entry in &meta {
         let entry_path = PathBuf::from(&entry.path);
         if entry_path.exists() {
             if let Ok(entry_meta) = fs::metadata(&entry_path) {
-                // Si el tamaño coincide y el nombre del archivo contiene el nombre original
-                // (Los archivos guardados tienen formato {timestamp}_{original_name})
-                if entry_meta.len() == file_size && entry_path.to_string_lossy().contains(&*original_name) {
+                if entry_meta.len() == file_size && files_have_same_fingerprint(&src, &entry_path, file_size) {
                     return Ok(Some(entry.path.clone()));
                 }
             }
@@ -314,14 +312,59 @@ pub async fn delete_custom_video(app: AppHandle, path: String) -> Result<(), Str
 
 #[tauri::command]
 pub async fn rename_custom_video(app: AppHandle, path: String, new_name: String) -> Result<(), String> {
+    let trimmed = new_name.trim().to_string();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return Err("El nombre debe tener entre 1 y 80 caracteres.".to_string());
+    }
+    if !trimmed.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_') {
+        return Err("El nombre solo puede contener letras, números, espacios, guiones o guiones bajos.".to_string());
+    }
+
     let mut meta = load_video_meta(&app);
     if let Some(m) = meta.iter_mut().find(|m| m.path == path) {
-        m.name = new_name;
+        m.name = trimmed;
     } else {
-        meta.push(VideoMeta { path, name: new_name });
+        meta.push(VideoMeta { path, name: trimmed });
     }
     save_video_meta(&app, &meta);
     Ok(())
+}
+
+/// Compara rápidamente dos archivos del mismo tamaño leyendo sus primeros y últimos 64KB.
+fn files_have_same_fingerprint(a: &std::path::Path, b: &std::path::Path, file_size: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const SAMPLE: usize = 65_536;
+
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+
+    let head_len = (file_size as usize).min(SAMPLE);
+    let mut buf_a = vec![0u8; head_len];
+    let mut buf_b = vec![0u8; head_len];
+    if fa.read_exact(&mut buf_a).is_err() || fb.read_exact(&mut buf_b).is_err() {
+        return false;
+    }
+    if buf_a != buf_b {
+        return false;
+    }
+
+    if file_size > SAMPLE as u64 {
+        let tail_offset = file_size - SAMPLE as u64;
+        if fa.seek(SeekFrom::Start(tail_offset)).is_err() || fb.seek(SeekFrom::Start(tail_offset)).is_err() {
+            return false;
+        }
+        let mut tail_a = vec![0u8; SAMPLE];
+        let mut tail_b = vec![0u8; SAMPLE];
+        if fa.read_exact(&mut tail_a).is_err() || fb.read_exact(&mut tail_b).is_err() {
+            return false;
+        }
+        if tail_a != tail_b {
+            return false;
+        }
+    }
+
+    true
 }
 
 

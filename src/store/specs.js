@@ -102,11 +102,15 @@ export const useSpecsStore = defineStore('specs', () => {
   const mpvTimePos = ref(0);
   const mpvDuration = ref(0);
   const mpvPaused = ref(false);
+  const mpvActivePath = ref('');
   const lastMpvEvent = ref(null);
   const mpvSessionToken = ref(0);
 
+  let lastTimePosUpdateTs = 0;
+
   const nextMpvSession = () => {
     mpvSessionToken.value++;
+    lastTimePosUpdateTs = 0;
     return mpvSessionToken.value;
   };
 
@@ -114,11 +118,21 @@ export const useSpecsStore = defineStore('specs', () => {
     if (!mpvEvent) return;
     if (mpvEvent.event === 'property-change') {
       if (mpvEvent.name === 'time-pos' && typeof mpvEvent.data === 'number') {
-        mpvTimePos.value = mpvEvent.data;
+        const now = Date.now();
+        // Propagar de inmediato el primer fotograma (>0) o reset (<=0) y limitar actualizaciones
+        // posteriores a 1 cada 2s para evitar presión constante de reactividad y GC en Vue.
+        if (mpvTimePos.value <= 0 || mpvEvent.data <= 0 || (now - lastTimePosUpdateTs) >= 2000) {
+          lastTimePosUpdateTs = now;
+          mpvTimePos.value = mpvEvent.data;
+        }
       } else if (mpvEvent.name === 'duration' && typeof mpvEvent.data === 'number') {
         mpvDuration.value = mpvEvent.data;
       } else if (mpvEvent.name === 'pause') {
         mpvPaused.value = !!mpvEvent.data;
+      } else if (mpvEvent.name === 'path' && typeof mpvEvent.data === 'string') {
+        mpvActivePath.value = mpvEvent.data;
+        // Permitir que el siguiente time-pos > 0 del archivo recién cargado se propague al instante
+        lastTimePosUpdateTs = 0;
       }
     } else if (mpvEvent.event === 'end-file') {
       lastMpvEvent.value = { event: 'end-file', reason: mpvEvent.reason, ts: Date.now() };
@@ -237,10 +251,10 @@ export const useSpecsStore = defineStore('specs', () => {
       console.warn('[Store Save] Failed to save specs to localStorage:', e);
     }
     
-    updateTheme(specs.store);
+    updateTheme(currentSpecs.value.store);
   };
 
-  const loadSpecs = async () => {
+  const loadSpecs = async ({ waitBackground = true } = {}) => {
     isLoading.value = true;
     
     // 1. Cargar el tema lo más rápido posible para evitar parpadeo (FOUC)
@@ -384,10 +398,21 @@ export const useSpecsStore = defineStore('specs', () => {
             }));
             
             autoDetectedSpecs.value = detected;
-            currentSpecs.value = { 
-              ...autoDetectedSpecs.value, 
-              ...currentSpecs.value 
-            };
+            const hasPersistedStore = !!(storedSpecs && Object.keys(storedSpecs).length > 0);
+            if (hasPersistedStore) {
+              // En equipo ya configurado, los overrides guardados en store.json tienen prioridad
+              currentSpecs.value = { 
+                ...autoDetectedSpecs.value, 
+                ...currentSpecs.value 
+              };
+            } else {
+              // En primer inicio (o disco clonado sin store.json), el hardware real recién detectado
+              // debe prevalecer sobre cualquier caché vieja de localStorage
+              currentSpecs.value = {
+                ...currentSpecs.value,
+                ...autoDetectedSpecs.value
+              };
+            }
             if (currentSpecs.value.brand) {
               currentSpecs.value.brand = normalizeBrand(currentSpecs.value.brand);
             }
@@ -436,7 +461,7 @@ export const useSpecsStore = defineStore('specs', () => {
             }
 
             try {
-              if (typeof localStorage !== 'undefined') {
+              if (typeof localStorage !== 'undefined' && currentSpecs.value.firstStartCompleted) {
                 localStorage.setItem('zenit-specs', JSON.stringify(currentSpecs.value));
               }
             } catch (e) {}
@@ -445,7 +470,10 @@ export const useSpecsStore = defineStore('specs', () => {
           console.warn('[Zenit Specs] Background load error:', bgErr);
         }
       })();
-      return bgTask;
+      if (waitBackground) {
+        return await bgTask;
+      }
+      return;
     } catch (err) {
       console.error('Failed to load specs:', err);
     } finally {
@@ -470,7 +498,16 @@ export const useSpecsStore = defineStore('specs', () => {
       return window.__TAURI_INTERNALS__ ? '' : `/resources/${INTERNAL_PATHS[filePath]}`;
     }
 
-    // 3. Para rutas de archivos externos (Bóveda) o fallbacks
+    // 3. Si es un video de fondo con ruta relativa (/assets/videos/background-...)
+    if (filePath.startsWith('/assets/videos/') || filePath.startsWith('assets/videos/')) {
+      const fileName = filePath.substring(filePath.lastIndexOf('/') + 1);
+      if (window.__TAURI_INTERNALS__ && baseResourceDir.value) {
+        return convertFileSrc(`${baseResourceDir.value}/videos/background/${fileName}`);
+      }
+      return window.__TAURI_INTERNALS__ ? '' : `/resources/videos/background/${fileName}`;
+    }
+
+    // 4. Para rutas de archivos externos (Bóveda) o fallbacks
     // Solo usamos convertFileSrc si estamos en entorno Tauri
     if (!window.__TAURI_INTERNALS__) {
       return filePath;
@@ -534,6 +571,7 @@ export const useSpecsStore = defineStore('specs', () => {
     mpvTimePos,
     mpvDuration,
     mpvPaused,
+    mpvActivePath,
     lastMpvEvent,
     mpvSessionToken,
     nextMpvSession,

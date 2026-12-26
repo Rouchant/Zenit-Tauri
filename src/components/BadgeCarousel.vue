@@ -113,9 +113,9 @@ onUnmounted(() => {
   color: var(--white) !important;
 }
 
-/* Animación de entrada y micro-rebote activa ÚNICAMENTE en InfoView */
+/* Sin animación infinita continua para reducir uso de GPU/compositor en pantallas 120-240Hz */
 .badge-carousel-pill.is-infoview {
-  animation: bouncePulse 7.37s infinite ease-in-out;
+  animation: none;
 }
 
 /* Ajuste proporcional fijo para el modo salvapantallas de inactividad (VideoView) - 100% Estático */

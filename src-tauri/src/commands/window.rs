@@ -1,10 +1,34 @@
-use crate::state::AppState;
+use crate::state::{AppMode, AppState, chrono_millis};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+static IS_RESTARTING: AtomicBool = AtomicBool::new(false);
+static RETURN_WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Oculta de forma inmediata e incondicional la ventana flotante de retorno y desactiva su Z-order TOPMOST.
+pub fn hide_return_window(ret: &tauri::WebviewWindow) {
+    RETURN_WINDOW_ACTIVE.store(false, Ordering::SeqCst);
+    let _ = ret.set_always_on_top(false);
+    #[cfg(windows)]
+    if let Ok(hwnd) = ret.hwnd() {
+        unsafe {
+            SetWindowPos(
+                hwnd.0 as HWND,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
+        }
+    }
+    let _ = ret.hide();
+}
 
 // --- COMANDOS TAURI ---
 
@@ -24,20 +48,24 @@ pub async fn minimize_app(
         .get_webview_window("return")
         .ok_or("Return window not found")?;
 
-    // Desactivar temporalmente la vigilancia de foco para evitar bucles durante la minimización
+    // Desactivar temporalmente la vigilancia de foco y pausar el Master Engine mientras esté minimizado
     state.is_restoring_from_idle.store(false, Ordering::SeqCst);
     {
         let mut guard = state.enforce_always_on_top.lock().await;
         *guard = false;
     }
+    {
+        let mut mode_guard = state.current_mode.lock().await;
+        *mode_guard = AppMode::Minimized;
+    }
 
-    // 1. Posicionar, mostrar y enfocar la ventana flotante de retorno PRIMERO (mientras main sigue arriba)
-    // Esto garantiza que el foco pase directamente de main a return sin caer en el escritorio o apps de fondo.
-    position_return_window(&main_window, &return_window, store, brand).await?;
-
-    // 2. Minimizar la ventana principal y notificar al frontend
+    // 1. Minimizar la ventana principal PRIMERO y notificar al frontend para que "VER DETALLES"
+    // nunca se dibuje por encima de Zenit.
     main_window.minimize().map_err(|e| e.to_string())?;
     let _ = app.emit("pause-info-videos", ());
+
+    // 2. Posicionar y mostrar la ventana flotante de retorno SOLO mientras main siga minimizada
+    position_return_window(&main_window, &return_window, store, brand).await?;
 
     // 3. Iniciar el monitor de inactividad en segundo plano (vía Win32 API)
     start_idle_monitor(app.clone(), state.clone()).await;
@@ -54,6 +82,13 @@ pub async fn restore_app(app: AppHandle, state: tauri::State<'_, AppState>) -> R
     state.is_restoring_from_idle.store(false, Ordering::SeqCst);
     stop_idle_monitor(&state).await;
     stop_restore_monitor(&state).await;
+    {
+        let mut mode_guard = state.current_mode.lock().await;
+        if *mode_guard == AppMode::Minimized {
+            *mode_guard = AppMode::InfoView;
+            state.last_mode_change_ms.store(chrono_millis() as u64, Ordering::SeqCst);
+        }
+    }
     restore_app_logic(&app, true).await
 }
 
@@ -69,8 +104,17 @@ pub fn quit_app(app: AppHandle) {
 
 /// Reinicia limpiamente la aplicación (protegido contra invocaciones simultáneas/duplicadas).
 pub fn do_restart(app: &AppHandle) {
+    if IS_RESTARTING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        log::debug!("[Zenit] Reinicio ya en curso. Ignorando invocación duplicada.");
+        return;
+    }
+
     log::info!("[Zenit] Reiniciando la aplicación de forma limpia...");
     crate::guardian::ALLOW_CLOSE.store(true, Ordering::SeqCst);
+    crate::guardian::stop_keyboard_guardian();
 
     #[cfg(windows)]
     {
@@ -78,13 +122,35 @@ pub fn do_restart(app: &AppHandle) {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             let exe_str = exe_path.to_str().unwrap_or_default();
-            let ps_cmd = format!("Start-Sleep -Milliseconds 400; Start-Process -FilePath \"{}\"", exe_str);
-            let _ = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            unsafe {
-                windows_sys::Win32::System::Threading::ExitProcess(0);
+            if !exe_str.is_empty() {
+                let ps_cmd = format!(
+                    "Start-Sleep -Milliseconds 400; Start-Process -FilePath '{}'",
+                    exe_str.replace('\'', "''")
+                );
+                let ps_spawned = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .is_ok();
+
+                let relauncher_spawned = if ps_spawned {
+                    true
+                } else {
+                    log::warn!("[Zenit] PowerShell falló al relanzar; usando fallback cmd.exe...");
+                    let cmd_str = format!("ping 127.0.0.1 -n 2 >nul & start \"\" \"{}\"", exe_str);
+                    std::process::Command::new("cmd")
+                        .args(["/C", &cmd_str])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .is_ok()
+                };
+
+                if relauncher_spawned {
+                    unsafe {
+                        windows_sys::Win32::System::Threading::ExitProcess(0);
+                    }
+                }
+                log::warn!("[Zenit] Relanzadores externos fallaron; usando app.restart() nativo.");
             }
         }
     }
@@ -121,6 +187,8 @@ pub async fn close_splashscreen(app: AppHandle) -> Result<(), String> {
                 let _ = main_window.set_fullscreen(true);
             }
         }
+        let _ = main_window.unminimize();
+        let _ = main_window.show();
         let _ = main_window.set_focus();
     }
 
@@ -156,8 +224,189 @@ pub async fn set_always_on_top(
 
 // --- LÓGICA INTERNA (ABSTRACCIÓN) ---
 
+/// Determina si la ventana en primer plano pertenece a un overlay del Shell de Windows
+/// (Menú Inicio, Búsqueda, Centro de acciones, Widgets o menú contextual de la barra de tareas),
+/// excluyendo ventanas normales de apps o del Explorador de Archivos (`CabinetWClass`).
+fn is_windows_shell_overlay_name(exe_name: &str, class_name: &str) -> bool {
+    let exe = exe_name.to_ascii_lowercase();
+    if matches!(
+        exe.as_str(),
+        "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "searchui.exe"
+            | "shellexperiencehost.exe"
+            | "widgets.exe"
+    ) {
+        return true;
+    }
+
+    let is_shell_tray_class = matches!(
+        class_name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "DV2ControlHost"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Xaml_WindowedPopupClass"
+            | "#32768"
+    );
+
+    if is_shell_tray_class && (exe == "explorer.exe" || exe.is_empty()) {
+        return true;
+    }
+
+    false
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> i32;
+}
+
+/// Inspecciona la ventana actualmente en primer plano en Windows.
+/// Retorna `(is_zenit_foreground, is_windows_shell_overlay)`.
+#[cfg(windows)]
+fn inspect_foreground_for_dismiss(main_hwnd: HWND) -> (bool, bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == 0 {
+            return (false, false);
+        }
+
+        let mut fg_pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut fg_pid);
+        if fg == main_hwnd || (fg_pid != 0 && fg_pid == GetCurrentProcessId()) {
+            return (true, false);
+        }
+
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(fg, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        let mut exe_name = String::new();
+        if fg_pid != 0 {
+            let h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, fg_pid);
+            if h_proc != 0 {
+                let mut path_buf = [0u16; 512];
+                let mut path_len = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(h_proc, 0, path_buf.as_mut_ptr(), &mut path_len) != 0
+                    && path_len > 0
+                {
+                    let full = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                    if let Some(base) = full.rsplit(['\\', '/']).next() {
+                        exe_name = base.to_string();
+                    }
+                }
+                CloseHandle(h_proc);
+            }
+        }
+
+        (false, is_windows_shell_overlay_name(&exe_name, &class_name))
+    }
+}
+
+#[cfg(not(windows))]
+fn inspect_foreground_for_dismiss(_main_hwnd: HWND) -> (bool, bool) {
+    (true, false)
+}
+
+/// Envía `VK_ESCAPE` ANTES de tocar/enfocar Zenit si el Menú Inicio o un overlay del Shell está abierto
+/// (en 1 o múltiples monitores), o si Zenit no tiene foco en pantalla única.
+/// Espera 70ms para que Windows cierre la banda Z-order de StartMenuExperienceHost antes de reclamar foco.
+/// Retorna `true` si se envió `VK_ESCAPE` para bajar un overlay.
+async fn dismiss_windows_overlays_before_focus(main_hwnd: HWND) -> bool {
+    let (is_zenit_fg, is_shell_overlay) = inspect_foreground_for_dismiss(main_hwnd);
+    if is_zenit_fg {
+        return false;
+    }
+
+    let single_monitor = get_monitor_count() <= 1;
+    let should_send_esc = is_shell_overlay || single_monitor;
+
+    if should_send_esc {
+        log::info!(
+            "[Window] Bajando Menú Inicio/overlay con VK_ESCAPE antes de enfocar Zenit (shell_overlay={}, single_monitor={})",
+            is_shell_overlay,
+            single_monitor
+        );
+        unsafe {
+            keybd_event(0x1B, 0, 0, 0); // Presionar ESC (VK_ESCAPE = 0x1B)
+            keybd_event(0x1B, 0, 0x0002, 0); // Soltar ESC
+        }
+        // Dar tiempo al Shell de Windows 10/11 para bajar StartMenuExperienceHost antes de enfocar main
+        tokio::time::sleep(tokio::time::Duration::from_millis(70)).await;
+        return true;
+    }
+
+    false
+}
+
+/// Baja el Menú Inicio / overlays de Windows (si quedaron abiertos) y devuelve el foco/TOPMOST a Zenit
+/// al entrar en `InactivityVideo` desde `InfoView` o `ModalOpen`, SIN emitir `play-info-videos`.
+pub async fn dismiss_start_menu_and_focus_main(app: &AppHandle) {
+    let Some(main_window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    if let Some(return_window) = app.get_webview_window("return") {
+        hide_return_window(&return_window);
+    }
+
+    let state = app.state::<AppState>();
+    {
+        let mut guard = state.enforce_always_on_top.lock().await;
+        *guard = true;
+    }
+
+    let Ok(hwnd) = main_window.hwnd() else {
+        return;
+    };
+    let main_hwnd = hwnd.0 as HWND;
+
+    // 1. Bajar Menú Inicio / overlays ANTES de tocar foco de main
+    let dismissed = dismiss_windows_overlays_before_focus(main_hwnd).await;
+    let (is_zenit_fg, _) = inspect_foreground_for_dismiss(main_hwnd);
+
+    // 2. Traer Zenit al frente y reforzar TOPMOST si se bajó un overlay o en pantalla única sin foco
+    if dismissed || (!is_zenit_fg && get_monitor_count() <= 1) {
+        if main_window.is_minimized().unwrap_or(false) {
+            let _ = main_window.unminimize();
+        }
+        let _ = main_window.show();
+        let _ = main_window.set_always_on_top(true);
+        force_foreground_window(main_hwnd);
+        let _ = main_window.set_focus();
+        unsafe {
+            SetWindowPos(
+                main_hwnd,
+                -1isize as HWND, // HWND_TOPMOST
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
 /// Ejecuta la secuencia de restauración de la ventana principal:
-/// Unminimize -> Show -> Focus -> Force Foreground.
+/// Hide Return -> Dismiss Start Menu (ESC antes de restaurar) -> Unminimize -> Show -> Focus -> Force Foreground.
 pub async fn restore_app_logic(app: &AppHandle, emit_play_info: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     let main_window = app
@@ -172,31 +421,36 @@ pub async fn restore_app_logic(app: &AppHandle, emit_play_info: bool) -> Result<
         *guard = true;
     }
 
-    // 1. Restaurar y traer la ventana principal al primer plano PRIMERO
-    // Esto evita que Windows transfiera el foco al escritorio o apps de abajo durante la transición.
+    // 1. Ocultar y desactivar TOPMOST de la ventana flotante de retorno INMEDIATAMENTE
+    // ANTES de des-minimizar Zenit, garantizando que nunca quede por encima de la aplicación.
+    hide_return_window(&return_window);
+
+    // 2. Bajar Menú Inicio / overlays de Windows ANTES de unminimize/show (mientras aún tienen foco)
+    let main_hwnd_opt = main_window.hwnd().ok().map(|h| h.0 as HWND);
+    let dismissed = if let Some(main_hwnd) = main_hwnd_opt {
+        dismiss_windows_overlays_before_focus(main_hwnd).await
+    } else {
+        false
+    };
+
+    // 3. Restaurar y traer la ventana principal al primer plano
     let res_unmin = main_window.unminimize();
     let res_show = main_window.show();
 
-    // En configuración multi-monitor (ej. ZenBook Duo o pantalla secundaria), NO enviar la tecla ESC
-    // ni forzar el foco agresivamente para evitar sacar de pantalla completa reproductores de video (YouTube/VLC) en el segundo monitor.
-    if get_monitor_count() <= 1 {
-        unsafe {
-            keybd_event(0x1B, 0, 0, 0); // Presionar ESC (VK_ESCAPE = 0x1B)
-            keybd_event(0x1B, 0, 0x0002, 0); // Soltar ESC
-        }
-
-        if let Ok(hwnd) = main_window.hwnd() {
-            force_foreground_window(hwnd.0 as HWND);
+    // En pantalla única, o si acabamos de bajar el Menú Inicio/Shell overlay en multi-monitor,
+    // reclamar el foco para Zenit sin perturbar reproductores en pantalla secundaria.
+    if get_monitor_count() <= 1 || dismissed {
+        if let Some(main_hwnd) = main_hwnd_opt {
+            force_foreground_window(main_hwnd);
         }
         let _ = main_window.set_focus();
     }
 
-    // 2. Ocultar la ventana flotante de retorno AHORA que main ya está visible
-    let _ = return_window.hide();
-    let _ = return_window.set_always_on_top(false);
+    // Doble salvaguarda: asegurar que la ventana de retorno siga oculta tras el foco
+    hide_return_window(&return_window);
 
     if emit_play_info {
-        // 3. Notificar al frontend para que comience a montar los videos de fondo
+        // 4. Notificar al frontend para que comience a montar los videos de fondo
         let _ = app.emit("play-info-videos", ());
     }
 
@@ -211,25 +465,59 @@ unsafe extern "system" {
     fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
 }
 
-/// Fuerza que una ventana pase al primer plano en Windows sin ser bloqueada por la restricción de robo de foco.
-/// Utiliza AttachThreadInput para vincular temporalmente los hilos de entrada y evitar delegar foco al Menú Inicio.
+/// Fuerza que una ventana pase al primer plano en Windows sin corromper la cola de entrada del teclado.
+/// Usa el hilo UI real propietario de `hwnd` (no el hilo worker de Tokio) y solo desadjunta si `AttachThreadInput` tuvo éxito.
 pub fn force_foreground_window(hwnd: HWND) {
     unsafe {
         let foreground_hwnd = GetForegroundWindow();
-        let current_thread_id = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-        if foreground_hwnd != 0 {
+        let target_thread_id = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        if foreground_hwnd != 0 && foreground_hwnd != hwnd {
             let foreground_thread_id = GetWindowThreadProcessId(foreground_hwnd, std::ptr::null_mut());
-            if foreground_thread_id != 0 && foreground_thread_id != current_thread_id {
-                AttachThreadInput(current_thread_id, foreground_thread_id, 1);
+            if foreground_thread_id != 0 && target_thread_id != 0 && foreground_thread_id != target_thread_id {
+                let attached = AttachThreadInput(target_thread_id, foreground_thread_id, 1) != 0;
                 SetForegroundWindow(hwnd);
                 BringWindowToTop(hwnd);
-                AttachThreadInput(current_thread_id, foreground_thread_id, 0);
+                if attached {
+                    AttachThreadInput(target_thread_id, foreground_thread_id, 0);
+                }
                 return;
             }
         }
         SetForegroundWindow(hwnd);
         BringWindowToTop(hwnd);
     }
+}
+
+/// Calcula de forma consistente el tamaño y posición lógica de la ventana de retorno
+/// manteniendo un tamaño físico constante independiente del DPI y orientación (portrait/landscape).
+pub fn compute_return_window_rect(monitor: &tauri::Monitor) -> (LogicalSize<f64>, LogicalPosition<f64>) {
+    let scale_factor = monitor.scale_factor();
+    let work_area = monitor.work_area();
+    let work_area_size = work_area.size.to_logical::<f64>(scale_factor);
+    let work_area_pos = work_area.position.to_logical::<f64>(scale_factor);
+
+    let physical_width = monitor.size().width as f64;
+    let physical_height = monitor.size().height as f64;
+
+    // Siempre usamos el lado mayor como referencia para que el tamaño del botón
+    // sea idéntico tanto en pantallas landscape como portrait (ej. Zenbook Duo vertical).
+    let longest_side = physical_width.max(physical_height);
+    let scale_base = (longest_side / 1920.0).max(1.0);
+
+    let target_physical_width = 240.0 * scale_base;
+    let target_physical_height = 200.0 * scale_base;
+
+    // Dividimos por scale_factor para neutralizar el escalado DPI de Windows
+    let width = target_physical_width / scale_factor;
+    let height = target_physical_height / scale_factor;
+    let window_size = LogicalSize::new(width, height);
+
+    // Posicionar relativo al área de trabajo visible (excluye barra de tareas)
+    // Desplazamos levemente hacia arriba (-30.0 px lógicos) para balance óptico
+    let x = work_area_pos.x + work_area_size.width - window_size.width - 20.0;
+    let y = work_area_pos.y + (work_area_size.height - window_size.height) / 2.0 - 30.0;
+
+    (window_size, LogicalPosition::new(x, y))
 }
 
 /// Configura la posición de la ventana de retorno en el lateral derecho (centrado verticalmente) del monitor principal.
@@ -240,36 +528,9 @@ async fn position_return_window(
     brand: Option<String>,
 ) -> Result<(), String> {
     if let Ok(Some(monitor)) = main.primary_monitor() {
-        let scale_factor = monitor.scale_factor();
-        let work_area = monitor.work_area();
-        let work_area_size = work_area.size.to_logical::<f64>(scale_factor);
-        let work_area_pos = work_area.position.to_logical::<f64>(scale_factor);
-
-        // Lógica de escalado físico constante (Neutraliza el DPI de Windows para el contenedor)
-        let dpi_factor = scale_factor;
-        let physical_width = monitor.size().width as f64;
-        let physical_height = monitor.size().height as f64;
-
-        // Siempre usamos el lado mayor como referencia para que el tamaño del botón
-        // sea idéntico tanto en pantallas landscape como portrait (ej. Zenbook Duo vertical).
-        let longest_side = physical_width.max(physical_height);
-        let scale_base = (longest_side / 1920.0).max(1.0);
-
-        let target_physical_width = 240.0 * scale_base;
-        let target_physical_height = 200.0 * scale_base;
-
-        // Dividimos por el dpi_factor para que Windows no lo agrande
-        let width = target_physical_width / dpi_factor;
-        let height = target_physical_height / dpi_factor;
-        let window_size = LogicalSize::new(width, height);
-
-        // Posicionar relativo al área de trabajo visible (excluye barra de tareas)
-        // Desplazamos levemente hacia arriba (-30.0 px lógicos) para balance óptico
-        let x = work_area_pos.x + work_area_size.width - window_size.width - 20.0;
-        let y = work_area_pos.y + (work_area_size.height - window_size.height) / 2.0 - 30.0;
-
+        let (window_size, window_pos) = compute_return_window_rect(&monitor);
         let _ = ret.set_size(window_size);
-        let _ = ret.set_position(LogicalPosition::new(x, y));
+        let _ = ret.set_position(window_pos);
     }
 
     // Pasar el contexto de la tienda y marca a la ventana de retorno mediante eventos nativos seguros
@@ -287,15 +548,20 @@ async fn position_return_window(
         },
     );
 
-    // Esperar 50ms para que el SO aplique el tamaño/posición y el WebView aplique el tema de forma invisible
+    // Esperar 50ms para que el SO aplique la minimización de main y el WebView aplique el tema de forma invisible
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
+    // Salvaguarda: si Zenit ya fue restaurado durante esos 50ms, NO mostrar "VER DETALLES"
+    if !main.is_minimized().unwrap_or(false) {
+        hide_return_window(ret);
+        return Ok(());
+    }
+
+    RETURN_WINDOW_ACTIVE.store(true, Ordering::SeqCst);
     ret.show().map_err(|e| e.to_string())?;
     ret.set_always_on_top(true).map_err(|e| e.to_string())?;
-    if let Ok(hwnd) = ret.hwnd() {
-        force_foreground_window(hwnd.0 as HWND);
-    }
-    let _ = ret.set_focus(); // Forzar foco activo en la ventana de retorno
+    // Mostrar el botón flotante TOPMOST SIN robar el foco del teclado (SWP_NOACTIVATE)
+    // para que el usuario pueda escribir inmediatamente en apps de Windows en "Prueba esta PC".
     if let Ok(hwnd) = ret.hwnd() {
         unsafe {
             SetWindowPos(
@@ -305,21 +571,25 @@ async fn position_return_window(
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
         }
     }
 
     // --- Z-Order Restoring Loop ---
     let ret_clone = ret.clone();
+    let main_clone = main.clone();
     tauri::async_runtime::spawn(async move {
-        // Ejecutamos el refuerzo periódico mientras la ventana de retorno sea visible.
-        // Cuando se restaure la app principal, la ventana se oculta (visible=false) y este hilo termina.
-        while ret_clone.is_visible().unwrap_or(false) {
+        // Reforzar TOPMOST ÚNICAMENTE mientras RETURN_WINDOW_ACTIVE siga en true y main siga minimizada.
+        while RETURN_WINDOW_ACTIVE.load(Ordering::SeqCst) {
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-            // Volvemos a comprobar la visibilidad tras el sleep para evitar condiciones de carrera
-            if !ret_clone.is_visible().unwrap_or(false) {
+            // Si la ventana principal dejó de estar minimizada o se pidió ocultar retorno, cerrar inmediatamente
+            if !RETURN_WINDOW_ACTIVE.load(Ordering::SeqCst)
+                || !main_clone.is_minimized().unwrap_or(false)
+                || !ret_clone.is_visible().unwrap_or(false)
+            {
+                hide_return_window(&ret_clone);
                 break;
             }
 
@@ -333,7 +603,6 @@ async fn position_return_window(
                         0,
                         0,
                         // SWP_NOACTIVATE es CRÍTICO para no robar el foco del usuario (ej. escribiendo en otra app)
-                        // NO usar SWP_SHOWWINDOW aquí para evitar mostrarla si se acaba de ocultar
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
@@ -361,9 +630,6 @@ async fn start_idle_monitor(app: AppHandle, state: tauri::State<'_, AppState>) {
     let handle = tauri::async_runtime::spawn(async move {
         const IDLE_LIMIT_MS: u64 = 90_000;
         const POLL_INTERVAL: u64 = 2; // Cada 2 segundos
-        const ACTIVITY_THRESHOLD: u64 = 3_000; // 3 segundos de actividad para detectar "retorno"
-
-        let mut is_restored = false;
 
         // Pequeño margen de seguridad para evitar falsos positivos por latencia en VMs
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -373,7 +639,7 @@ async fn start_idle_monitor(app: AppHandle, state: tauri::State<'_, AppState>) {
             let idle_time = get_system_idle_time();
 
             // Si el PC está inactivo por el tiempo límite, restaurar Zenit (Modo Kiosk Activo)
-            if !is_restored && idle_time >= IDLE_LIMIT_MS {
+            if idle_time >= IDLE_LIMIT_MS {
                 // Marcar restauración automática por inactividad y cancelar el monitor de barra de tareas
                 // para evitar que Focused(true) o restore_monitor disparen play-info-videos por error.
                 is_restoring_flag.store(true, Ordering::SeqCst);
@@ -384,8 +650,12 @@ async fn start_idle_monitor(app: AppHandle, state: tauri::State<'_, AppState>) {
                     }
                 }
                 {
+                    let state_inside = app_clone.state::<AppState>();
+                    state_inside
+                        .last_mode_change_ms
+                        .store(chrono_millis() as u64, Ordering::SeqCst);
                     let mut mode_guard = current_mode_clone.lock().await;
-                    *mode_guard = crate::state::AppMode::InactivityVideo;
+                    *mode_guard = AppMode::InactivityVideo;
                 }
 
                 // Notificar al frontend ANTES de restaurar para que cambie a modo video mientras está oculto
@@ -395,16 +665,17 @@ async fn start_idle_monitor(app: AppHandle, state: tauri::State<'_, AppState>) {
                 tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
                 let _ = restore_app_logic(&app_clone, false).await;
-                is_restored = true;
-                // Pequeña espera para evitar detectar la actividad propia de la restauración
+
+                // Sellar last_mode_change_ms DESPUÉS de restore_app_logic (y su posible VK_ESCAPE)
+                // para que el margen de gracia absorba el ESC sintético sin salir de InactivityVideo.
+                app_clone
+                    .state::<AppState>()
+                    .last_mode_change_ms
+                    .store(chrono_millis() as u64, Ordering::SeqCst);
+
+                // Pequeña espera para absorber eventos sintéticos de foco antes de ceder control al Rust Master Engine
                 tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
                 is_restoring_flag.store(false, Ordering::SeqCst);
-            }
-
-            // Si ya se restauró pero detectamos actividad real del cliente, salir del loop
-            if is_restored && idle_time < ACTIVITY_THRESHOLD {
-                is_restoring_flag.store(false, Ordering::SeqCst);
-                let _ = app_clone.emit("system-activity-detected", ());
                 break;
             }
         }
@@ -481,17 +752,25 @@ async fn start_restore_monitor(app: AppHandle, state: tauri::State<'_, AppState>
                 timer_guard.take(); // Desregistrar sin abortar — ya estamos ejecutando
             }
 
-            // Asegurar que el comportamiento de quiosco (siempre arriba) se reactive
+            // Asegurar que el comportamiento de quiosco (siempre arriba) y el modo InfoView se reactiven
             {
                 let mut guard = state_inside.enforce_always_on_top.lock().await;
                 *guard = true;
+            }
+            {
+                let mut mode_guard = state_inside.current_mode.lock().await;
+                if *mode_guard == AppMode::Minimized {
+                    *mode_guard = AppMode::InfoView;
+                    state_inside
+                        .last_mode_change_ms
+                        .store(chrono_millis() as u64, Ordering::SeqCst);
+                }
             }
 
             let _ = main_window.set_focus();
 
             // Ocultar la ventana flotante de retorno e ir al fondo
-            let _ = return_window.hide();
-            let _ = return_window.set_always_on_top(false);
+            hide_return_window(&return_window);
 
             let _ = app_clone.emit("play-info-videos", ());
         }
@@ -535,4 +814,28 @@ pub fn get_monitor_count() -> i32 {
 #[cfg(not(windows))]
 pub fn get_monitor_count() -> i32 {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_shell_overlay_detection() {
+        // Overlays del Shell de Windows 10/11 deben detectarse siempre
+        assert!(is_windows_shell_overlay_name("StartMenuExperienceHost.exe", "Windows.UI.Core.CoreWindow"));
+        assert!(is_windows_shell_overlay_name("startmenuexperiencehost.exe", ""));
+        assert!(is_windows_shell_overlay_name("SearchHost.exe", "Windows.UI.Core.CoreWindow"));
+        assert!(is_windows_shell_overlay_name("SearchApp.exe", "Windows.UI.Core.CoreWindow"));
+        assert!(is_windows_shell_overlay_name("ShellExperienceHost.exe", "Windows.UI.Core.CoreWindow"));
+        assert!(is_windows_shell_overlay_name("Widgets.exe", "Windows.UI.Core.CoreWindow"));
+        assert!(is_windows_shell_overlay_name("explorer.exe", "Shell_TrayWnd"));
+        assert!(is_windows_shell_overlay_name("explorer.exe", "#32768"));
+
+        // Apps normales y ventanas de Explorador de Archivos NO deben confundirse con overlays
+        assert!(!is_windows_shell_overlay_name("explorer.exe", "CabinetWClass"));
+        assert!(!is_windows_shell_overlay_name("chrome.exe", "Chrome_WidgetWin_1"));
+        assert!(!is_windows_shell_overlay_name("vlc.exe", "Qt5QWindowIcon"));
+        assert!(!is_windows_shell_overlay_name("zenit.exe", "Window Class"));
+    }
 }

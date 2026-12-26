@@ -6,7 +6,6 @@ mod state;
 use std::fs;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
-use tauri_plugin_global_shortcut::{Code, Modifiers};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Mutex;
 
@@ -17,12 +16,11 @@ use crate::state::AppState;
 /// Configura plugins, estado global, handlers de comandos y eventos de ventana.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Habilitar aceleración por hardware en video y rasterización GPU optimizada en WebView2
-    // Habilitar aceleración por hardware en video y rasterización GPU optimizada en WebView2
+    // Habilitar aceleración por hardware segura (respetando GPU blocklist) y límites holgados de memoria/caché en WebView2 para operación 24/7
     #[cfg(windows)]
     std::env::set_var(
         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        "--enable-gpu-rasterization --disable-features=UseHardwareOverlay --ignore-gpu-blocklist --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
+        "--enable-gpu-rasterization --disable-features=UseHardwareOverlay --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --aggressive-cache-discard --disk-cache-size=10485760 --media-cache-size=67108864 --js-flags=--max-old-space-size=512"
     );
 
     tauri::Builder::default()
@@ -46,22 +44,6 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::new().build()) // Persistencia de datos simple
         .plugin(tauri_plugin_notification::init()) // Notificaciones de sistema
         .plugin(tauri_plugin_prevent_default::init()) // Previene shortcuts de navegador (F5, etc.)
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, _event| {
-                    if shortcut.key == Code::KeyZ
-                        && shortcut.mods == (Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT)
-                    {
-                        app.exit(0);
-                    }
-                    if shortcut.key == Code::KeyR
-                        && shortcut.mods == (Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT)
-                    {
-                        commands::window::do_restart(app);
-                    }
-                })
-                .build(),
-        )
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -82,21 +64,15 @@ pub fn run() {
             #[cfg(windows)]
             {
                 use std::os::windows::ffi::OsStrExt;
-                use std::os::windows::process::CommandExt;
-                use tauri::Manager;
 
-                let mut lib_dir = app.path().resource_dir().unwrap_or_default();
-                lib_dir.push("lib");
+                let clean_res_dir = crate::state::get_resource_dir(app.handle());
+                let lib_dir = crate::state::get_lib_dir(app.handle());
+
+                // Desbloqueo nativo síncrono de Zone.Identifier (SmartScreen) antes de cargar libmpv o videos.
+                // Es instantáneo (<1ms), no lanza PowerShell y evita race conditions al iniciar libmpv.
                 if lib_dir.exists() {
-                    // Desbloquear libmpv y dependencias en segundo plano si tienen Zone.Identifier (SmartScreen)
-                    let lib_dir_str = lib_dir.to_string_lossy().to_string();
-                    std::thread::spawn(move || {
-                        let _ = std::process::Command::new("powershell")
-                            .args(["-WindowStyle", "Hidden", "-Command", &format!("Get-ChildItem -Path '{}' -Recurse -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue", lib_dir_str)])
-                            .creation_flags(0x08000000)
-                            .status();
-                    });
-
+                    log::info!("[Setup] Registrando directorio DLL libmpv: {:?}", lib_dir);
+                    unblock_zone_identifier_recursive(&lib_dir);
                     let mut path_utf16: Vec<u16> = lib_dir.as_os_str().encode_wide().collect();
                     path_utf16.push(0); // Null terminator
                     unsafe {
@@ -104,6 +80,12 @@ pub fn run() {
                             path_utf16.as_ptr(),
                         );
                     }
+                } else {
+                    log::warn!("[Setup] Directorio libmpv no encontrado en {:?}", lib_dir);
+                }
+                let videos_dir = clean_res_dir.join("videos");
+                if videos_dir.exists() {
+                    unblock_zone_identifier_recursive(&videos_dir);
                 }
             }
 
@@ -123,6 +105,9 @@ pub fn run() {
                 enforce_always_on_top: Arc::new(Mutex::new(true)), // Flag para vigilancia de foco
                 current_mode: Arc::new(Mutex::new(crate::state::AppMode::InfoView)),
                 is_restoring_from_idle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                last_mode_change_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                    crate::state::chrono_millis() as u64,
+                )),
             });
 
             // 2. Ejecutar configuración del sistema (Energía, Registro, etc.)
@@ -205,36 +190,65 @@ pub fn run() {
                 }
             }
 
-            // 11. Watchdog de Responsividad de Frontend (Heartbeat JS)
+            // 11. Watchdog de Responsividad de Frontend (Heartbeat JS con escalamiento seguro)
             let app_handle_hb = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                const STALE_RELOAD_SECS: u64 = 25;
+                const RELOAD_GRACE_SECS: u64 = 35;
+                let mut reload_attempted_at: Option<std::time::Instant> = None;
+
                 tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
                 loop {
                     tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
                     let last_hb = system::get_last_heartbeat();
-                    if last_hb > 0 {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if now > last_hb && (now - last_hb) > 25 {
+                    if last_hb == 0 {
+                        continue;
+                    }
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let stale_secs = now.saturating_sub(last_hb);
+
+                    if stale_secs <= STALE_RELOAD_SECS {
+                        reload_attempted_at = None;
+                        continue;
+                    }
+
+                    match reload_attempted_at {
+                        None => {
+                            reload_attempted_at = Some(std::time::Instant::now());
                             log::error!(
-                                "[Heartbeat Watchdog] Frontend no ha enviado latidos en {}s (UI congelada). Recargando ventana...",
-                                now - last_hb
+                                "[Heartbeat Watchdog] Frontend sin latidos por {}s (UI congelada). Solicitando recarga de ventana...",
+                                stale_secs
                             );
                             if let Some(main_win) = app_handle_hb.get_webview_window("main") {
                                 let _ = main_win.eval("window.location.reload()");
                             }
                         }
+                        Some(tried_at) if tried_at.elapsed().as_secs() >= RELOAD_GRACE_SECS => {
+                            log::error!(
+                                "[Heartbeat Watchdog] WebView2 no respondió {}s después de reload() (stale {}s). Escalando a reinicio completo...",
+                                tried_at.elapsed().as_secs(),
+                                stale_secs
+                            );
+                            window::do_restart(&app_handle_hb);
+                            break;
+                        }
+                        Some(_) => {
+                            // Esperar dentro del periodo de gracia a que termine la recarga sin provocar bucle
+                        }
                     }
                 }
             });
 
-            // 12. Motor Principal de Estado e Inactividad (Rust Master Engine)
+            // 12. Motor Principal de Estado e Inactividad (Rust Master Engine) + Reciclaje Preventivo 24h
             let app_handle_state = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 const IDLE_LIMIT_MS: u64 = 90_000;
                 const ACTIVITY_THRESHOLD_MS: u64 = 3_000;
+                const PREVENTIVE_RECYCLE_SECS: u64 = 24 * 60 * 60; // 24 horas
+                let app_start_time = std::time::Instant::now();
                 let mut last_mode_change = std::time::Instant::now();
                 let mut info_view_start = std::time::Instant::now();
                 let mut prev_mode = crate::state::AppMode::InfoView;
@@ -260,21 +274,44 @@ pub fn run() {
                         crate::state::AppMode::InfoView => {
                             let info_view_duration_ms = info_view_start.elapsed().as_millis() as u64;
                             if idle_time >= IDLE_LIMIT_MS && info_view_duration_ms >= IDLE_LIMIT_MS {
+                                // Reciclaje preventivo silencioso tras 24h continuas de operación sin nadie interactuando:
+                                // libera fragmentación acumulada en WebView2 / drivers GPU antes del siguiente ciclo.
+                                if app_start_time.elapsed().as_secs() >= PREVENTIVE_RECYCLE_SECS {
+                                    log::info!("[Rust Master Engine] 24h continuas cumplidas en estado inactivo. Ejecutando reciclaje preventivo limpio...");
+                                    drop(guard);
+                                    window::do_restart(&app_handle_state);
+                                    break;
+                                }
+
                                 *guard = crate::state::AppMode::InactivityVideo;
                                 prev_mode = crate::state::AppMode::InactivityVideo;
+                                drop(guard);
+
+                                // Bajar el Menú Inicio / overlays de Windows si quedaron abiertos y enfocar Zenit
+                                // SIN emitir play-info-videos, y sellar el margen de gracia DESPUÉS del VK_ESCAPE.
+                                window::dismiss_start_menu_and_focus_main(&app_handle_state).await;
+
                                 last_mode_change = std::time::Instant::now();
+                                state.last_mode_change_ms.store(
+                                    crate::state::chrono_millis() as u64,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
                                 log::info!("[Rust Master Engine] 90s de InfoView e inactividad OS cumplidos. Transicionando a InactivityVideo");
                                 let _ = app_handle_state.emit("app-mode-changed", crate::state::AppMode::InactivityVideo);
                             }
                         }
                         crate::state::AppMode::InactivityVideo => {
-                            // Margen de gracia de 4 segundos tras la transición para ignorar eventos sintéticos residuales
-                            if last_mode_change.elapsed().as_secs() >= 4 {
+                            // Margen de gracia de 5 segundos tras la transición para ignorar eventos sintéticos residuales (ej. ESC para cerrar Menú Inicio)
+                            if last_mode_change.elapsed().as_secs() >= 5 {
                                 if idle_time < ACTIVITY_THRESHOLD_MS {
                                     *guard = crate::state::AppMode::InfoView;
                                     prev_mode = crate::state::AppMode::InfoView;
                                     last_mode_change = std::time::Instant::now();
                                     info_view_start = std::time::Instant::now();
+                                    state.last_mode_change_ms.store(
+                                        crate::state::chrono_millis() as u64,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
                                     log::info!("[Rust Master Engine] Actividad OS detectada (<3s). Transicionando a InfoView");
                                     let _ = app_handle_state.emit("app-mode-changed", crate::state::AppMode::InfoView);
                                 } else if last_mode_change.elapsed().as_secs() >= 300 {
@@ -283,6 +320,10 @@ pub fn run() {
                                     prev_mode = crate::state::AppMode::InfoView;
                                     last_mode_change = std::time::Instant::now();
                                     info_view_start = std::time::Instant::now();
+                                    state.last_mode_change_ms.store(
+                                        crate::state::chrono_millis() as u64,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
                                     log::warn!("[Rust Master Engine Watchdog] InactivityVideo superó el límite máximo de 300s. Ejecutando Auto-Sanación a InfoView...");
                                     let _ = app_handle_state.emit("app-mode-changed", crate::state::AppMode::InfoView);
                                 }
@@ -292,11 +333,26 @@ pub fn run() {
                             if idle_time >= IDLE_LIMIT_MS {
                                 *guard = crate::state::AppMode::InactivityVideo;
                                 prev_mode = crate::state::AppMode::InactivityVideo;
+                                drop(guard);
+
+                                // Bajar el Menú Inicio / overlays si quedaron abiertos con un modal antes de arrancar video
+                                window::dismiss_start_menu_and_focus_main(&app_handle_state).await;
+
                                 last_mode_change = std::time::Instant::now();
-                                log::info!("[Rust Master Engine] 90s de inactividad detectados con modal abierto. Cerrando modales y transicionando a InactivityVideo");
-                                let _ = app_handle_state.emit("close-all-modals", ());
+                                state.last_mode_change_ms.store(
+                                    crate::state::chrono_millis() as u64,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                log::info!("[Rust Master Engine] 90s de inactividad detectados con modal abierto. Transicionando a InactivityVideo y cerrando modales");
+                                // Emitir app-mode-changed ANTES de close-all-modals para que Vue ya tenga isVideoMode=true
+                                // al cerrar el modal y nunca dispare resumeInfoVideos() ni setAppMode('infoView') por error.
                                 let _ = app_handle_state.emit("app-mode-changed", crate::state::AppMode::InactivityVideo);
+                                let _ = app_handle_state.emit("close-all-modals", ());
                             }
+                        }
+                        crate::state::AppMode::FirstStart | crate::state::AppMode::Minimized => {
+                            // FirstStart nunca se autocierra por inactividad.
+                            // Minimized delega el monitoreo de inactividad a window.rs (start_idle_monitor).
                         }
                     }
                 }
@@ -349,29 +405,10 @@ pub fn run() {
 
                         if let Some(ret_win) = handle.get_webview_window("return") {
                             if let Ok(Some(monitor)) = ret_win.primary_monitor() {
-                                let scale_factor = monitor.scale_factor();
-                                let work_area = monitor.work_area();
-
-                                // 1. Recalcular tamaño físico proporcional a la resolución (Base 1920px)
-                                let monitor_width = monitor.size().width as f64;
-                                let physical_width =
-                                    (240.0 * (monitor_width / 1920.0)).round() as u32;
-                                let physical_height =
-                                    (200.0 * (monitor_width / 1920.0)).round() as u32;
-                                let _ = ret_win.set_size(tauri::PhysicalSize::new(
-                                    physical_width,
-                                    physical_height,
-                                ));
-
-                                // 2. Recalcular posición (Centrado vertical relativo a la zona de trabajo visible)
-                                let x = work_area.position.x + work_area.size.width as i32
-                                    - physical_width as i32
-                                    - 20;
-                                let y_offset = (30.0 * scale_factor).round() as i32;
-                                let y = work_area.position.y
-                                    + (work_area.size.height as i32 - physical_height as i32) / 2
-                                    - y_offset;
-                                let _ = ret_win.set_position(tauri::PhysicalPosition::new(x, y));
+                                let (window_size, window_pos) =
+                                    window::compute_return_window_rect(&monitor);
+                                let _ = ret_win.set_size(window_size);
+                                let _ = ret_win.set_position(window_pos);
 
                                 // Forzar un refresco visual
                                 let _ = ret_win.request_user_attention(None);
@@ -398,11 +435,10 @@ pub fn run() {
                                     .is_restoring_from_idle
                                     .load(std::sync::atomic::Ordering::SeqCst);
                                 if ret_win.is_visible().unwrap_or(false) && !is_idle_restore {
-                                    let _ = ret_win.hide();
-                                    let _ = ret_win.set_always_on_top(false);
+                                    window::hide_return_window(&ret_win);
                                     let _ = window.emit("play-info-videos", ());
 
-                                    // Detener el monitor de inactividad
+                                    // Detener el monitor de inactividad y retornar modo a InfoView
                                     let handle = window.app_handle().clone();
                                     tauri::async_runtime::spawn(async move {
                                         let state = handle.state::<AppState>();
@@ -410,10 +446,13 @@ pub fn run() {
                                         if let Some(h) = timer_guard.take() {
                                             h.abort();
                                         }
+                                        let mut mode_guard = state.current_mode.lock().await;
+                                        if *mode_guard == crate::state::AppMode::Minimized {
+                                            *mode_guard = crate::state::AppMode::InfoView;
+                                        }
                                     });
                                 } else {
-                                    let _ = ret_win.hide();
-                                    let _ = ret_win.set_always_on_top(false);
+                                    window::hide_return_window(&ret_win);
                                 }
                             }
                             // Re-activar la vigilancia de foco al recuperar el foco de la ventana principal
@@ -422,7 +461,9 @@ pub fn run() {
                             tauri::async_runtime::spawn(async move {
                                 let state = handle.state::<AppState>();
                                 let mode = *state.current_mode.lock().await;
-                                if mode != crate::state::AppMode::ModalOpen {
+                                if mode != crate::state::AppMode::ModalOpen
+                                    && mode != crate::state::AppMode::FirstStart
+                                {
                                     let mut guard = state.enforce_always_on_top.lock().await;
                                     *guard = true;
                                 }
@@ -442,7 +483,10 @@ pub fn run() {
                                     let guard = mode_flag.lock().await;
                                     *guard
                                 };
-                                if mode == crate::state::AppMode::ModalOpen {
+                                if mode == crate::state::AppMode::ModalOpen
+                                    || mode == crate::state::AppMode::FirstStart
+                                    || mode == crate::state::AppMode::Minimized
+                                {
                                     return;
                                 }
 
@@ -462,7 +506,14 @@ pub fn run() {
                                         // y evitar colisiones de navegación por teclado en el Menú Inicio / Shell
                                         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-                                        if !window_clone.is_minimized().unwrap_or(false)
+                                        // Re-validar estado tras los 50ms: no robar foco si se abrió un modal, diálogo o se minimizó
+                                        let mode_after = { *mode_flag.lock().await };
+                                        let enforce_after = { *enforce_flag.lock().await };
+                                        if enforce_after
+                                            && mode_after != crate::state::AppMode::ModalOpen
+                                            && mode_after != crate::state::AppMode::FirstStart
+                                            && mode_after != crate::state::AppMode::Minimized
+                                            && !window_clone.is_minimized().unwrap_or(false)
                                             && window_clone.is_visible().unwrap_or(true)
                                         {
                                             if let Ok(hwnd) = window_clone.hwnd() {
@@ -488,6 +539,23 @@ pub fn run() {
 
     // Limpieza al cerrar: desinstalar el hook de teclado
     guardian::stop_keyboard_guardian();
+}
+
+/// Elimina de forma nativa y síncrona el flujo NTFS `:Zone.Identifier` (Mark of the Web / SmartScreen)
+/// en todos los archivos de un directorio recursivamente. Ignora silenciosamente errores de permiso o inexistencia.
+#[cfg(windows)]
+fn unblock_zone_identifier_recursive(dir: &std::path::Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                unblock_zone_identifier_recursive(&path);
+            } else if path.is_file() {
+                let ads_path = format!("{}:Zone.Identifier", path.to_string_lossy());
+                let _ = fs::remove_file(&ads_path);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -4,6 +4,7 @@ import { useSpecsStore, INTERNAL_VIDEOS, normalizeBrand } from '../../store/spec
 import { tauriAPI, notify } from '../../api/tauriApi';
 import { getVersion } from '@tauri-apps/api/app';
 import { BADGES_CATALOG } from '../../utils/badges';
+import CustomSelect from '../CustomSelect.vue';
 
 const emit = defineEmits(['close']);
 const store = useSpecsStore();
@@ -133,6 +134,60 @@ const INTERNAL_OPTIONS = computed(() => {
 
 const LANDING_INTERNAL_OPTIONS = INTERNAL_OPTIONS;
 
+const brandDropdownItems = [
+    { label: 'ASUS', value: 'ASUS' },
+    { label: 'Lenovo', value: 'Lenovo' },
+    { label: 'HP', value: 'HP' },
+    { label: 'Samsung', value: 'Samsung' },
+    { label: 'Acer', value: 'Acer' },
+    { label: 'Otro (Sin Logo)', value: 'Otro' }
+];
+
+const storeDropdownItems = [
+    { label: 'Otras', value: 'none' },
+    { label: 'Falabella', value: 'falabella' },
+    { label: 'Paris', value: 'paris' },
+    { label: 'Ripley', value: 'ripley' }
+];
+
+const landingVideoDropdownItems = computed(() => {
+    const items = [
+        {
+            group: 'Videos del Sistema',
+            options: INTERNAL_OPTIONS.value.map(v => ({ label: v.name, value: v.path }))
+        }
+    ];
+    if (savedVideos.value.length > 0) {
+        items.push({
+            group: 'Bóveda (Subidos)',
+            options: savedVideos.value.map(v => ({ label: formatPath(v.path), value: v.path }))
+        });
+    }
+    return items;
+});
+
+const getInactivityDropdownItems = (slotIndex) => {
+    const activeSlotsCount = editableSpecs.customVideoPaths.filter(s => s.path).length;
+    const isOnlyActiveSlot = activeSlotsCount <= 1 && Boolean(editableSpecs.customVideoPaths[slotIndex]?.path);
+
+    const items = [];
+    // Solo permitir "Slot disponible" si este NO es el último slot con video activo
+    if (!isOnlyActiveSlot) {
+        items.push({ label: 'Slot disponible', value: '', isPlaceholder: true });
+    }
+    items.push({
+        group: 'Videos del Sistema',
+        options: INTERNAL_OPTIONS.value.map(v => ({ label: v.name, value: v.path }))
+    });
+    if (savedVideos.value.length > 0) {
+        items.push({
+            group: 'Bóveda (Subidos)',
+            options: savedVideos.value.map(v => ({ label: formatPath(v.path), value: v.path }))
+        });
+    }
+    return items;
+};
+
 const isProcessing = ref(false);
 const isSelectingVideo = ref(false);
 const slotErrorIndex = ref(null);
@@ -159,17 +214,26 @@ const getVideoDisplayName = (path) => {
     return formatPath(path);
 };
 
-const save = () => {
-    // Si la lista no tiene ningun video con path e intentan guardar "custom", se devuelve a default
-    const hasAnyCustomVideo = editableSpecs.customVideoPaths && editableSpecs.customVideoPaths.some(v => v.path);
-    if (editableSpecs.videoType === 'custom' && !hasAnyCustomVideo) {
-        editableSpecs.videoType = 'default';
-    }
-    if (editableSpecs.landingVideoType === 'custom' && !editableSpecs.customLandingVideoPath) {
+const save = async () => {
+    // Garantizar que Video Home nunca quede vacío
+    if (!editableSpecs.customLandingVideoPath) {
+        editableSpecs.customLandingVideoPath = INTERNAL_VIDEOS.GENERIC_LANDING;
+        editableSpecs.customLandingVideoName = getVideoDisplayName(editableSpecs.customLandingVideoPath);
         editableSpecs.landingVideoType = 'default';
     }
 
-    store.saveCustom(editableSpecs);
+    // Garantizar que siempre exista al menos 1 video de inactividad seleccionado
+    const hasAnyCustomVideo = editableSpecs.customVideoPaths && editableSpecs.customVideoPaths.some(v => v.path);
+    if (!hasAnyCustomVideo) {
+        const defaultPromo = isAsus.value ? INTERNAL_VIDEOS.ASUS_PROMO : INTERNAL_VIDEOS.GENERIC_PROMO;
+        editableSpecs.customVideoPaths[0] = {
+            name: getVideoDisplayName(defaultPromo),
+            path: defaultPromo
+        };
+        editableSpecs.videoType = 'default';
+    }
+
+    await store.saveCustom(editableSpecs);
     notify('Zenit', 'Configuración guardada exitosamente ✓');
     emit('close');
 };
@@ -261,61 +325,72 @@ const removeVideo = (index) => {
     editableSpecs.customVideoPaths[index].name = '';
 };
 
-const deleteSavedVideo = async (path) => {
+const pendingDeleteVideo = ref(null);
+
+const deleteSavedVideo = (path) => {
     if (isProcessing.value) return;
 
     const matched = savedVideos.value.find(v => v.path === path);
     const alias = matched ? matched.name : formatPath(path);
-    
-    if (confirm(`¿Estás seguro de que quieres eliminar físicamente '${alias}'? Se borrarán todas las referencias.`)) {
-        isProcessing.value = true;
-        try {
-            // Lógica de SUCESIÓN: Intentar encontrar un video para reemplazar en los slots ativos
-            const currentIndex = savedVideos.value.findIndex(v => v.path === path);
-            let successor = null;
-            if (savedVideos.value.length > 1) {
-                // Elegir el de arriba, o el de abajo si es el primero
-                const targetIdx = currentIndex > 0 ? currentIndex - 1 : currentIndex + 1;
-                successor = savedVideos.value[targetIdx];
-            }
+    pendingDeleteVideo.value = { path, alias };
+};
 
-            await tauriAPI.deleteCustomVideo(path);
-            
-            // Actualizar referencias si el video estaba en uso
-            if (editableSpecs.customLandingVideoPath === path) {
-                if (successor) {
-                    editableSpecs.customLandingVideoPath = successor.path;
-                    editableSpecs.customLandingVideoName = successor.name;
-                } else {
-                    // Fallback a Genérico
-                    editableSpecs.customLandingVideoPath = INTERNAL_VIDEOS.GENERIC_LANDING;
-                    onVaultSelectionChange(null, 'landing');
-                    editableSpecs.landingVideoType = 'default';
-                }
-            }
+const cancelDeleteSavedVideo = () => {
+    pendingDeleteVideo.value = null;
+};
 
-            editableSpecs.customVideoPaths.forEach(slot => {
-                if (slot.path === path) {
-                    if (successor) {
-                        slot.path = successor.path;
-                        slot.name = successor.name;
-                    } else {
-                        // Fallback Inteligente (Asus vs Genérico)
-                        const isAsus = store.isAsus;
-                        slot.path = isAsus ? INTERNAL_VIDEOS.ASUS_PROMO : INTERNAL_VIDEOS.GENERIC_PROMO;
-                        onVaultSelectionChange(slot, 'inactivity');
-                    }
-                }
-            });
+const confirmDeleteSavedVideo = async () => {
+    if (!pendingDeleteVideo.value || isProcessing.value) return;
+    const { path } = pendingDeleteVideo.value;
+    pendingDeleteVideo.value = null;
 
-            const videos = await tauriAPI.listCustomVideos();
-            if (videos) savedVideos.value = videos;
-            notify('Zenit', 'Video eliminado. Se han restaurado los valores por defecto según hardware.');
-        } catch (err) {
-            notify('Error', 'No se pudo eliminar el video.');
-        } finally {
-            isProcessing.value = false;
+    isProcessing.value = true;
+    try {
+        // Lógica de SUCESIÓN: Intentar encontrar un video para reemplazar en los slots activos
+        const currentIndex = savedVideos.value.findIndex(v => v.path === path);
+        let successor = null;
+        if (savedVideos.value.length > 1) {
+            // Elegir el de arriba, o el de abajo si es el primero
+            const targetIdx = currentIndex > 0 ? currentIndex - 1 : currentIndex + 1;
+            successor = savedVideos.value[targetIdx];
         }
+
+        await tauriAPI.deleteCustomVideo(path);
+        
+        // Actualizar referencias si el video estaba en uso
+        if (editableSpecs.customLandingVideoPath === path) {
+            if (successor) {
+                editableSpecs.customLandingVideoPath = successor.path;
+                editableSpecs.customLandingVideoName = successor.name;
+            } else {
+                // Fallback a Genérico
+                editableSpecs.customLandingVideoPath = INTERNAL_VIDEOS.GENERIC_LANDING;
+                onVaultSelectionChange(null, 'landing');
+                editableSpecs.landingVideoType = 'default';
+            }
+        }
+
+        editableSpecs.customVideoPaths.forEach(slot => {
+            if (slot.path === path) {
+                if (successor) {
+                    slot.path = successor.path;
+                    slot.name = successor.name;
+                } else {
+                    // Fallback Inteligente (Asus vs Genérico)
+                    const isAsus = store.isAsus;
+                    slot.path = isAsus ? INTERNAL_VIDEOS.ASUS_PROMO : INTERNAL_VIDEOS.GENERIC_PROMO;
+                    onVaultSelectionChange(slot, 'inactivity');
+                }
+            }
+        });
+
+        const videos = await tauriAPI.listCustomVideos();
+        if (videos) savedVideos.value = videos;
+        notify('Zenit', 'Video eliminado. Se han restaurado los valores por defecto según hardware.');
+    } catch (err) {
+        notify('Error', 'No se pudo eliminar el video.');
+    } finally {
+        isProcessing.value = false;
     }
 };
 
@@ -440,16 +515,11 @@ const openUpdatesUrl = async () => {
                         <div class="input-group">
                             <label for="brand-select">Marca (Fabricante)</label>
                             <div class="input-with-action">
-                                <div class="custom-select" style="flex: 1;">
-                                    <select id="brand-select" name="brand" v-model="editableSpecs.brand">
-                                        <option value="ASUS">ASUS</option>
-                                        <option value="Lenovo">Lenovo</option>
-                                        <option value="HP">HP</option>
-                                        <option value="Samsung">Samsung</option>
-                                        <option value="Acer">Acer</option>
-                                        <option value="Otro">Otro (Sin Logo)</option>
-                                    </select>
-                                </div>
+                                <CustomSelect
+                                    id="brand-select"
+                                    v-model="editableSpecs.brand"
+                                    :items="brandDropdownItems"
+                                />
                                 <button class="restore-btn" @click="restoreField('brand')" title="Restaurar marca detectada por hardware">↺</button>
                             </div>
                         </div>
@@ -568,13 +638,12 @@ const openUpdatesUrl = async () => {
                     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 30px;">
                         <div class="store-config input-group">
                             <label for="store-select">Retail / Tienda</label>
-                            <div class="custom-select" style="max-width: 350px;">
-                                <select id="store-select" name="store" v-model="editableSpecs.store">
-                                    <option value="none">Otras</option>
-                                    <option value="falabella">Falabella</option>
-                                    <option value="paris">Paris</option>
-                                    <option value="ripley">Ripley</option>
-                                </select>
+                            <div style="max-width: 350px;">
+                                <CustomSelect
+                                    id="store-select"
+                                    v-model="editableSpecs.store"
+                                    :items="storeDropdownItems"
+                                />
                             </div>
                         </div>
                         <div class="background-config" v-if="isAsus">
@@ -601,17 +670,12 @@ const openUpdatesUrl = async () => {
                                 <div style="flex: 7; display: flex; flex-direction: column; gap: 12px; border-right: 1px solid rgba(255,255,255,0.1); padding-right: 20px;">
                                     <strong style="font-size: 0.85rem; color: var(--white);">Opcion 1: Internos / Bóveda</strong>
                                     <div style="display: flex; gap: 10px; align-items: center;">
-                                        <div class="custom-select" style="flex: 1;">
-                                            <select v-model="editableSpecs.customLandingVideoPath" :class="{ 'is-placeholder': !editableSpecs.customLandingVideoPath }" @change="onVaultSelectionChange(editableSpecs, 'landing')">
-                                                <option value="" class="placeholder-option">Slot disponible</option>
-                                                <optgroup label="Videos del Sistema">
-                                                    <option v-for="v in LANDING_INTERNAL_OPTIONS" :key="v.path" :value="v.path">{{ v.name }}</option>
-                                                </optgroup>
-                                                <optgroup label="Bóveda (Subidos)" v-if="savedVideos.length > 0">
-                                                    <option v-for="v in savedVideos" :key="v.path" :value="v.path">{{ formatPath(v.path) }}</option>
-                                                </optgroup>
-                                            </select>
-                                        </div>
+                                        <CustomSelect
+                                            v-model="editableSpecs.customLandingVideoPath"
+                                            :items="landingVideoDropdownItems"
+                                            placeholder="Seleccionar video"
+                                            @change="onVaultSelectionChange(editableSpecs, 'landing')"
+                                        />
                                         <div v-if="Object.values(INTERNAL_VIDEOS).includes(editableSpecs.customLandingVideoPath)" class="video-path-badge" style="width: 170px !important; flex-shrink: 0; box-sizing: border-box;">Asset interno</div>
                                         <button v-else-if="editableSpecs.customLandingVideoPath && savedVideos.some(v => v.path === editableSpecs.customLandingVideoPath)" class="btn btn-danger select-file-btn danger-btn" style="padding: 0 15px !important; margin: 0; flex-shrink: 0; width: 170px !important; box-sizing: border-box;" @click="deleteSavedVideo(editableSpecs.customLandingVideoPath)">🗑️ Eliminar físicamente</button>
                                     </div>
@@ -659,17 +723,12 @@ const openUpdatesUrl = async () => {
                                     <div style="flex: 7; display: flex; flex-direction: column; gap: 12px; border-right: 1px solid rgba(255,255,255,0.1); padding-right: 20px;">
                                         <strong style="font-size: 0.85rem; color: var(--white);">Opcion 1: Internos / Bóveda</strong>
                                         <div style="display: flex; gap: 10px; align-items: center;">
-                                            <div class="custom-select" style="flex: 1;">
-                                                <select v-model="slot.path" :class="{ 'is-placeholder': !slot.path }" @change="onVaultSelectionChange(slot, 'inactivity')">
-                                                    <option value="" class="placeholder-option">Slot disponible</option>
-                                                    <optgroup label="Videos del Sistema">
-                                                        <option v-for="v in INTERNAL_OPTIONS" :key="v.path" :value="v.path">{{ v.name }}</option>
-                                                    </optgroup>
-                                                    <optgroup label="Bóveda (Subidos)" v-if="savedVideos.length > 0">
-                                                        <option v-for="v in savedVideos" :key="v.path" :value="v.path">{{ formatPath(v.path) }}</option>
-                                                    </optgroup>
-                                                </select>
-                                            </div>
+                                            <CustomSelect
+                                                v-model="slot.path"
+                                                :items="getInactivityDropdownItems(index)"
+                                                placeholder="Slot disponible"
+                                                @change="onVaultSelectionChange(slot, 'inactivity')"
+                                            />
                                             <div v-if="Object.values(INTERNAL_VIDEOS).includes(slot.path)" class="video-path-badge" style="width: 170px !important; flex-shrink: 0; box-sizing: border-box;">Asset interno</div>
                                             <button v-else-if="slot.path && savedVideos.some(v => v.path === slot.path)" class="btn btn-danger select-file-btn danger-btn" style="padding: 0 15px !important; margin: 0; flex-shrink: 0; width: 170px !important; box-sizing: border-box;" @click="deleteSavedVideo(slot.path)">🗑️ Eliminar físicamente</button>
                                         </div>
@@ -859,11 +918,66 @@ const openUpdatesUrl = async () => {
             <button class="btn primary save-all-btn" @click="save">Guardar Cambios</button>
             <button class="btn secondary" @click="emit('close')">Cerrar</button>
         </div>
+
+        <!-- Diálogo no bloqueante para confirmar eliminación física de video (evita congelar Heartbeat Watchdog) -->
+        <div v-if="pendingDeleteVideo" class="confirm-delete-overlay">
+            <div class="confirm-delete-card">
+                <h3>Eliminar video de la Bóveda</h3>
+                <p>¿Estás seguro de que quieres eliminar físicamente <strong>{{ pendingDeleteVideo.alias }}</strong>? Se actualizarán todas las referencias activas.</p>
+                <div class="confirm-delete-actions">
+                    <button class="btn btn-danger danger-btn" @click="confirmDeleteSavedVideo">Sí, eliminar</button>
+                    <button class="btn secondary" @click="cancelDeleteSavedVideo">Cancelar</button>
+                </div>
+            </div>
+        </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+.confirm-delete-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.confirm-delete-card {
+  background: #1a1d28;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+  padding: 24px 28px;
+  max-width: 440px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: var(--white);
+}
+
+.confirm-delete-card h3 {
+  margin: 0;
+  font-size: 1.1rem;
+  color: #ff6b6b;
+}
+
+.confirm-delete-card p {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.confirm-delete-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 6px;
+}
+
 .tabs-menu {
   display: flex;
   gap: 15px;

@@ -40,11 +40,22 @@ pub struct SystemSpecs {
 // --- COMANDO PRINCIPAL ---
 
 /// Comando principal invocado por el frontend para obtener todas las especificaciones del sistema.
-/// Utiliza un sistema de caché para que la detección solo ocurra una vez por ejecución.
+/// Utiliza un sistema de caché para que la detección solo ocurra una vez por ejecución
+/// y corre WMI/PowerShell en `spawn_blocking` para no bloquear el executor asíncrono.
 #[tauri::command]
 pub async fn get_system_specs() -> Result<SystemSpecs, String> {
     if let Some(cached) = CACHED_SPECS.get() {
         return Ok(cached.clone());
+    }
+
+    tokio::task::spawn_blocking(collect_system_specs_sync)
+        .await
+        .map_err(|e| format!("Error ejecutando detección de hardware: {}", e))
+}
+
+fn collect_system_specs_sync() -> SystemSpecs {
+    if let Some(cached) = CACHED_SPECS.get() {
+        return cached.clone();
     }
 
     let sys = System::new_with_specifics(
@@ -100,7 +111,7 @@ pub async fn get_system_specs() -> Result<SystemSpecs, String> {
     };
 
     let _ = CACHED_SPECS.set(specs.clone());
-    Ok(specs)
+    specs
 }
 
 // --- ESTRUCTURAS INTERNAS ---
@@ -582,14 +593,7 @@ pub fn get_video_path(app: AppHandle) -> String {
 
 #[tauri::command]
 pub fn log_frontend_debug(msg: String) {
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("C:/Users/jmema/Proyectos/Zenit-Tauri/webview_debug.log")
-    {
-        use std::io::Write;
-        let _ = writeln!(file, "{}", msg);
-    }
+    log::info!("[Frontend] {}", msg);
 }
 
 /// Forza el brillo al 100% y desactiva el brillo adaptativo y el sueño mediante PowerShell.
@@ -782,6 +786,10 @@ pub async fn set_app_mode(
     let mut guard = state.current_mode.lock().await;
     if *guard != mode {
         *guard = mode;
+        state.last_mode_change_ms.store(
+            crate::state::chrono_millis() as u64,
+            Ordering::SeqCst,
+        );
         log::info!("[Rust Master Engine] AppMode cambiado a: {:?}", mode);
         let _ = app_handle.emit("app-mode-changed", mode);
     }
@@ -801,9 +809,21 @@ pub async fn notify_user_activity(
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    if state.is_restoring_from_idle.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
     let mut guard = state.current_mode.lock().await;
     if *guard == AppMode::InactivityVideo {
+        let now_ms = crate::state::chrono_millis() as u64;
+        let last_ms = state.last_mode_change_ms.load(Ordering::SeqCst);
+        // Margen de gracia de 1.5s para absorber eventos sintéticos al entrar en modo video
+        if now_ms.saturating_sub(last_ms) < 1500 {
+            return Ok(());
+        }
+
         *guard = AppMode::InfoView;
+        state.last_mode_change_ms.store(now_ms, Ordering::SeqCst);
         log::info!("[Rust Master Engine] Actividad de usuario detectada. Retornando a InfoView.");
         let _ = app_handle.emit("app-mode-changed", AppMode::InfoView);
     }
@@ -818,6 +838,10 @@ pub async fn notify_playlist_finished(
     let mut guard = state.current_mode.lock().await;
     if *guard == AppMode::InactivityVideo {
         *guard = AppMode::InfoView;
+        state.last_mode_change_ms.store(
+            crate::state::chrono_millis() as u64,
+            Ordering::SeqCst,
+        );
         log::info!("[Rust Master Engine] Playlist finalizada reportada por Vue. Retornando a InfoView.");
         let _ = app_handle.emit("app-mode-changed", AppMode::InfoView);
     }
@@ -826,18 +850,94 @@ pub async fn notify_playlist_finished(
 
 
 
-/// Obtiene el estado actual de la memoria RAM del sistema.
+#[cfg(windows)]
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+    fn SetProcessWorkingSetSize(
+        hProcess: windows_sys::Win32::Foundation::HANDLE,
+        dwMinimumWorkingSetSize: usize,
+        dwMaximumWorkingSetSize: usize,
+    ) -> i32;
+    fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> windows_sys::Win32::Foundation::HANDLE;
+    fn Process32FirstW(hSnapshot: windows_sys::Win32::Foundation::HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(hSnapshot: windows_sys::Win32::Foundation::HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> windows_sys::Win32::Foundation::HANDLE;
+}
+
+/// Obtiene el estado actual de la memoria RAM del sistema usando Win32 GlobalMemoryStatusEx
+/// (syscall directa sin asignaciones de memoria ni instancias repetidas de sysinfo).
 #[tauri::command]
-pub fn get_memory_status() -> MemoryStatus {
-    let mut sys = System::new_with_specifics(
-        RefreshKind::new().with_memory(MemoryRefreshKind::everything())
-    );
-    sys.refresh_memory();
+pub fn get_memory_status() -> MemoryStatusExResult {
+    get_memory_status_impl()
+}
 
-    let total_bytes = sys.total_memory();
-    let used_bytes = sys.used_memory();
-    let available_bytes = sys.available_memory();
+type MemoryStatusExResult = MemoryStatus;
 
+fn get_memory_status_impl() -> MemoryStatus {
+    #[cfg(windows)]
+    let (total_bytes, available_bytes) = unsafe {
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if GlobalMemoryStatusEx(&mut status) != 0 && status.ull_total_phys > 0 {
+            (status.ull_total_phys, status.ull_avail_phys)
+        } else {
+            let mut sys = System::new_with_specifics(
+                RefreshKind::new().with_memory(MemoryRefreshKind::everything())
+            );
+            sys.refresh_memory();
+            (sys.total_memory(), sys.available_memory())
+        }
+    };
+
+    #[cfg(not(windows))]
+    let (total_bytes, available_bytes) = {
+        let mut sys = System::new_with_specifics(
+            RefreshKind::new().with_memory(MemoryRefreshKind::everything())
+        );
+        sys.refresh_memory();
+        (sys.total_memory(), sys.available_memory())
+    };
+
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
     let total_mb = total_bytes / 1024 / 1024;
     let used_mb = used_bytes / 1024 / 1024;
     let available_mb = available_bytes / 1024 / 1024;
@@ -871,8 +971,90 @@ pub fn get_memory_status() -> MemoryStatus {
     }
 }
 
+/// Solicita a Windows recortar el Working Set de zenit.exe y de todos sus procesos hijos
+/// (especialmente msedgewebview2.exe, donde reside la mayor parte de la RAM en Tauri).
 #[tauri::command]
-pub fn trim_memory() {}
+pub fn trim_memory() {
+    #[cfg(windows)]
+    unsafe {
+        use std::collections::HashSet;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+
+        const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+        const PROCESS_SET_QUOTA: u32 = 0x0100;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        // 1. Recortar proceso principal (zenit.exe)
+        let self_handle = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(self_handle, usize::MAX, usize::MAX);
+
+        // 2. Encontrar y recortar procesos descendientes (msedgewebview2.exe del árbol de Zenit)
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == 0 || snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+
+        let mut all_procs: Vec<(u32, u32)> = Vec::new(); // (pid, ppid)
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                all_procs.push((entry.th32_process_id, entry.th32_parent_process_id));
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+
+        let root_pid = GetCurrentProcessId();
+        let mut tree_pids: HashSet<u32> = HashSet::new();
+        tree_pids.insert(root_pid);
+
+        // Expandir árbol de descendientes (WebView2 lanza subprocesos GPU/Renderer bajo su proceso browser)
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(pid, ppid) in &all_procs {
+                if tree_pids.contains(&ppid) && !tree_pids.contains(&pid) {
+                    tree_pids.insert(pid);
+                    changed = true;
+                }
+            }
+        }
+
+        let mut trimmed_children = 0u32;
+        for pid in tree_pids {
+            if pid == root_pid {
+                continue;
+            }
+            let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h != 0 {
+                if SetProcessWorkingSetSize(h, usize::MAX, usize::MAX) != 0 {
+                    trimmed_children += 1;
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+
+        log::info!(
+            "[RAM Watchdog] Working Set recortado en zenit.exe + {} subprocesos hijos WebView2.",
+            trimmed_children
+        );
+    }
+}
 
 #[cfg(not(windows))]
 fn get_wmi_details() -> Result<WmiData, Box<dyn std::error::Error>> {

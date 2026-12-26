@@ -7,7 +7,11 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-    ; Ejecutar script de configuración de Quiosco y exclusión de Antivirus de forma 100% silenciosa e invisible en segundo plano
-    ; Usamos Exec en vez de nsExec::Exec para no bloquear la finalización del instalador, permitiendo que el asistente abra al instante
-    Exec 'powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\Install-Kiosk.ps1" -InstallDir "$INSTDIR"'
+    ; 1. Paso SÍNCRONO y rápido (con privilegios de Administrador del instalador):
+    ;    Desbloquear Zone.Identifier (SmartScreen) y registrar exclusiones de Defender ANTES de que Zenit arranque.
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\Install-Kiosk.ps1" -InstallDir "$INSTDIR" -UnblockOnly'
+    Pop $0
+
+    ; 2. Paso en segundo plano: ajustes de energía (powercfg) y hardening de registro sin bloquear el cierre del instalador.
+    Exec 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\Install-Kiosk.ps1" -InstallDir "$INSTDIR"'
 !macroend

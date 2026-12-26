@@ -26,6 +26,7 @@ vi.mock('../src/api/tauriApi', () => ({
   tauriAPI: {
     getVideoPath: vi.fn().mockResolvedValue('C:\\Resources'),
     getSystemSpecs: vi.fn().mockResolvedValue({}),
+    notifyPlaylistFinished: vi.fn().mockResolvedValue(),
   }
 }));
 
@@ -125,5 +126,34 @@ describe('Pruebas Unitarias de Solidez y Redundancia MPV (VideoPlayer.vue)', () 
 
     // Confirmar que isVideoMode se mantiene activo (true)
     expect(store.isVideoMode).toBe(true);
+  });
+
+  it('NO debería cancelar el watchdog si time-pos > 0 proviene de un background-*.mp4 residual', async () => {
+    const store = useSpecsStore();
+    store.isMpvReady = true;
+    store.isVideoMode = true;
+    store.currentSpecs.customVideoPaths = [
+      { name: 'Promo', path: 'C:\\Videos\\promo.mp4' }
+    ];
+
+    mount(VideoPlayer);
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Simular que MPV sigue atascado en background-*.mp4 emitiendo time-pos > 0
+    store.handleGlobalMpvEvent({
+      event: 'property-change',
+      name: 'path',
+      data: 'C:\\Resources\\videos\\background\\background-va_default.mp4'
+    });
+    store.handleGlobalMpvEvent({
+      event: 'property-change',
+      name: 'time-pos',
+      data: 12.5
+    });
+
+    // Avanzar más allá de los 4 intentos del watchdog (4 x 2.6s) -> debe salir de isVideoMode para restaurar UI
+    await vi.advanceTimersByTimeAsync(12000);
+
+    expect(store.isVideoMode).toBe(false);
   });
 });

@@ -8,9 +8,17 @@ defineProps({
   id: String
 });
 
+const escapeHtml = (str) =>
+  String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 const formatText = (text) => {
   if (text === undefined || text === null) return '';
-  return String(text).replace(/_/g, '<br>');
+  return escapeHtml(text).replace(/_/g, '<br>');
 };
 </script>
 

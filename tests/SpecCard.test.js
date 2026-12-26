@@ -55,4 +55,17 @@ describe('Pruebas Unitarias - Componente SpecCard (UI Fallbacks)', () => {
     const subValueEl = wrapper.find('.spec-sub-value');
     expect(subValueEl.exists()).toBe(false);
   });
+
+  it('debería escapar etiquetas HTML potencialmente peligrosas y preservar saltos con "_"', () => {
+    const wrapper = mount(SpecCard, {
+      props: {
+        label: 'Procesador',
+        value: 'Intel <img src=x onerror=alert(1)>_Core i7'
+      }
+    });
+
+    const valueEl = wrapper.find('.spec-value');
+    expect(valueEl.find('img').exists()).toBe(false);
+    expect(valueEl.html()).toContain('&lt;img src=x onerror=alert(1)&gt;<br>Core i7');
+  });
 });

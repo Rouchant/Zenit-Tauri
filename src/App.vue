@@ -1,18 +1,5 @@
 <template>
   <div class="app-root" :class="{ 'is-mpv-ready': store.isMpvReady }">
-
-    <!-- Preload Fallback Images to prevent load/decoding flashes -->
-    <div style="display: none; position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none;" aria-hidden="true">
-      <img src="/assets/images/fallback-bg/background-asus_default.png" />
-      <img src="/assets/images/fallback-bg/background-asus_falabella.png" />
-      <img src="/assets/images/fallback-bg/background-asus_ripley.png" />
-      <img src="/assets/images/fallback-bg/background-asus_paris.png" />
-      <img src="/assets/images/fallback-bg/background-generic_default.png" />
-      <img src="/assets/images/fallback-bg/background-generic_falabella.png" />
-      <img src="/assets/images/fallback-bg/background-generic_ripley.png" />
-      <img src="/assets/images/fallback-bg/background-generic_paris.png" />
-    </div>
-
     <!-- Background Media Layers (Plano de fondo a pantalla física completa) -->
     <div class="background-wrapper">
       <!-- Static Layer (Always present as fallback/base) -->
@@ -231,7 +218,7 @@ import { tauriAPI } from './api/tauriApi';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { timers } from '@/utils/timers';
-import { init, command, setProperty, listenEvents } from 'tauri-plugin-libmpv-api';
+import { mpvController, isBackgroundVideoPath, pathsMatch } from './utils/mpvController';
 
 // Components
 import Header from './components/Header.vue';
@@ -250,7 +237,6 @@ const store = useSpecsStore();
 if (typeof window !== 'undefined') {
   window.specsStore = store;
 }
-const inactivityTimer = ref(null);
 const showPasswordModal = ref(false);
 const showAdminModal = ref(false);
 const showSpecsModal = ref(false);
@@ -274,12 +260,30 @@ const renderVideoView = ref(false);
 let lastMpvBgPath = ''; // Guard: última ruta cargada en MPV para evitar loadfile redundantes
 const isBgVideoLoading = ref(false);
 let bgLoadToken = 0;
-let isGlobalMpvListening = false;
 let bgVideoTimeout = null;
+let bgRetryTimer = null;
+let resumeInfoTimer = null;
+let videoModeEnteredAt = 0;
+let inactivityBgMismatchTicks = 0;
 let unlistenPowerResume = null;
 let unlistenMpvProps = null;
 let isRestartingApp = false;
 let isReloadingApp = false;
+
+const clearPendingBgTimers = () => {
+  if (bgVideoTimeout) {
+    clearTimeout(bgVideoTimeout);
+    bgVideoTimeout = null;
+  }
+  if (bgRetryTimer) {
+    clearTimeout(bgRetryTimer);
+    bgRetryTimer = null;
+  }
+  if (resumeInfoTimer) {
+    clearTimeout(resumeInfoTimer);
+    resumeInfoTimer = null;
+  }
+};
 
 const safeReloadApp = () => {
   if (isReloadingApp) return;
@@ -372,7 +376,9 @@ const handleHotspotClick = (mode) => {
 // Intento 3: d3d11va-copy (Máxima compatibilidad con drivers AMD Radeon / APUs)
 // Intento 4: no (Decodificación CPU por software, 100% infalible en Ryzen/Intel)
 const HWDEC_ATTEMPTS = ['d3d11va', 'd3d11va', 'd3d11va-copy', 'no'];
+const MPV_RETRY_DELAYS_MS = [400, 800, 1500];
 const MAX_MPV_INIT_ATTEMPTS = HWDEC_ATTEMPTS.length;
+let hasCompletedFirstBgPlay = false;
 
 const initMpvGlobal = async (forceReinit = false) => {
   if (store.isMpvReady && !forceReinit) return true;
@@ -381,18 +387,22 @@ const initMpvGlobal = async (forceReinit = false) => {
   for (let attempt = 1; attempt <= MAX_MPV_INIT_ATTEMPTS; attempt++) {
     try {
       const hwdecSetting = HWDEC_ATTEMPTS[attempt - 1];
-      await invoke('log_frontend_debug', { msg: `[App JS] Starting global init of libmpv (Attempt ${attempt}/${MAX_MPV_INIT_ATTEMPTS}, hwdec=${hwdecSetting})...` });
-      await init({
-        initialOptions: {
+      // Intentos 1-2 usan Direct3D 11 directo; intentos 3-4 degradan a 'auto' para tolerar drivers D3D11 defectuosos
+      const gpuApiSetting = attempt <= 2 ? 'd3d11' : 'auto';
+      await invoke('log_frontend_debug', { msg: `[App JS] Starting global init of libmpv (Attempt ${attempt}/${MAX_MPV_INIT_ATTEMPTS}, hwdec=${hwdecSetting}, gpu-api=${gpuApiSetting})...` });
+      await mpvController.initGlobal({
+        options: {
           'vo': 'gpu',
+          'gpu-api': gpuApiSetting,
           'hwdec': hwdecSetting,
           'fbo-format': 'rgba8',     // Evita colapsar bus de RAM compartida en equipos de gama baja
-          'scale': 'bicubic',        // Más nítido que bilinear para pantallas premium, pero ligero en i3
-          'dither': 'ordered',       // Suaviza degradados en pantallas premium sin impacto de GPU
+          'scale': 'bilinear',       // Escalado ligero para mantener clocks y temperatura bajos en 2.8K/4K
+          'dither': 'no',            // Elimina pasada de shader dither por fotograma
           'framedrop': 'vo',         // Salta frames si la GPU/CPU va lenta (evita cámara lenta)
-          'vd-lavc-fast': 'yes',     // Decodificación rápida en codecs H.264/HEVC
+          'vd-lavc-threads': '4',    // Techo de hilos seguro si cae a decodificación por software
           'cache': 'no',             // Desactiva la caché innecesaria de red
-          'demuxer-max-bytes': '10MiB', // Límite de RAM bajo y seguro para el N300
+          'demuxer-max-bytes': '16MiB',      // Margen cómodo para videos 4K/alto bitrate con RAM acotada
+          'demuxer-max-back-bytes': '4MiB',  // Historial reducido sin comprometer buffers de reproducción
           'keep-open': 'yes',
           'force-window': 'yes',
           'loop-file': 'inf',
@@ -405,16 +415,15 @@ const initMpvGlobal = async (forceReinit = false) => {
         observedProperties: [
           ['pause', 'flag'],
           ['time-pos', 'double', 'none'],
-        ]
+          ['duration', 'double', 'none'],
+          ['path', 'string', 'none'],
+        ],
+        onEvent: (mpvEvent) => {
+          store.handleGlobalMpvEvent(mpvEvent);
+        }
       });
       store.isMpvReady = true;
       console.log(`[App] Global libmpv initialized successfully (Attempt ${attempt})`);
-      if (window.__TAURI_INTERNALS__ && !isGlobalMpvListening) {
-        isGlobalMpvListening = true;
-        listenEvents((mpvEvent) => {
-          store.handleGlobalMpvEvent(mpvEvent);
-        });
-      }
       await invoke('log_frontend_debug', { msg: `[App JS] Global init of libmpv succeeded on attempt ${attempt}!` });
       return true;
     } catch (e) {
@@ -426,8 +435,9 @@ const initMpvGlobal = async (forceReinit = false) => {
       } catch (ignore) {}
 
       if (attempt < MAX_MPV_INIT_ATTEMPTS) {
-        // Pausa breve progresiva antes del siguiente reintento
-        await new Promise(res => setTimeout(res, attempt * 250));
+        // Pausa progresiva con holgura suficiente para escaneos en frío de SmartScreen/Defender
+        const delayMs = MPV_RETRY_DELAYS_MS[attempt - 1] || 1500;
+        await new Promise(res => setTimeout(res, delayMs));
       }
     }
   }
@@ -442,22 +452,25 @@ const reinitMpvGlobal = async () => {
 };
 
 const handleBgVideoFailure = async (reason = 'unknown') => {
+  // Si ya salimos de InfoView (ej. entramos a inactividad o modal), no reintentar el video de fondo
+  if (store.isVideoMode || store.isModalOpen || !shouldBePlaying.value || renderVideoView.value) {
+    clearPendingBgTimers();
+    isBgVideoLoading.value = false;
+    return;
+  }
+
   console.warn(`[App MPV Recovery] Background video failure detected (Reason: ${reason}, Retry ${bgRetryCount.value + 1}/3)`);
   bgRetryCount.value++;
   isBgVideoLoading.value = false;
-  hasSeenTimePosReset = false;
   showStaticFallback.value = true;
   lastMpvBgPath = ''; // Permitir reintento
-
-  if (bgVideoTimeout) {
-    clearTimeout(bgVideoTimeout);
-    bgVideoTimeout = null;
-  }
+  clearPendingBgTimers();
 
   // Si MPV no está listo, intentar re-inicializar el contexto nativo primero
   if (!store.isMpvReady) {
     console.log('[App MPV Recovery] MPV no está listo, intentando re-inicialización del módulo...');
     const reinitSuccess = await reinitMpvGlobal();
+    if (store.isVideoMode || store.isModalOpen || !shouldBePlaying.value) return;
     if (!reinitSuccess && bgRetryCount.value >= 3) {
       isBgVideoFailed.value = true;
       showStaticFallback.value = true;
@@ -468,24 +481,38 @@ const handleBgVideoFailure = async (reason = 'unknown') => {
   if (bgRetryCount.value === 1) {
     // Reintento 1: Volver a cargar la ruta del video suavemente sin destruir la instancia MPV
     console.log('[App MPV Recovery] Step 1: Soft reloading background video...');
-    setTimeout(() => playBgVideoNative(), 300);
+    bgRetryTimer = setTimeout(() => {
+      bgRetryTimer = null;
+      playBgVideoNative();
+    }, 300);
   } else if (bgRetryCount.value === 2) {
     // Reintento 2: Conmutar a decodificación por software CPU (aprovechando los 6-12 núcleos del Ryzen 5)
     console.log('[App MPV Recovery] Step 2: Switching hwdec to software decoding (hwdec: no)...');
     try {
       if (store.isMpvReady) {
-        await setProperty('hwdec', 'no');
+        await mpvController.setHwdec('no');
       }
     } catch (e) {
       console.warn('[App MPV Recovery] Could not set hwdec to no:', e);
     }
-    setTimeout(() => playBgVideoNative(), 300);
+    if (store.isVideoMode || store.isModalOpen || !shouldBePlaying.value) return;
+    bgRetryTimer = setTimeout(() => {
+      bgRetryTimer = null;
+      playBgVideoNative();
+    }, 300);
   } else if (bgRetryCount.value === 3) {
     // Reintento 3: Conmutar al video por defecto empaquetado (Win 11 / ASUS)
     console.log('[App MPV Recovery] Step 3: Falling back to default bundled promo video...');
     const defaultKey = store.isAsus ? '__ASUS_PROMO__' : '__GENERIC_PROMO__';
-    currentBgVideoSrc.value = defaultKey;
-    setTimeout(() => playBgVideoNative(), 300);
+    if (currentBgVideoSrc.value !== defaultKey) {
+      // El watcher de currentBgVideoSrc disparará playBgVideoNative automáticamente sin duplicar llamadas
+      currentBgVideoSrc.value = defaultKey;
+    } else {
+      bgRetryTimer = setTimeout(() => {
+        bgRetryTimer = null;
+        playBgVideoNative();
+      }, 300);
+    }
   } else {
     // Excedido límite de reintentos: Dejar la imagen estática HD de fallback activa suavemente
     console.error('[App MPV Recovery] All recovery steps exhausted. Keeping static background active.');
@@ -494,10 +521,15 @@ const handleBgVideoFailure = async (reason = 'unknown') => {
   }
 };
 
-// Detección reactiva de fotograma 1 mediante la posición mpvTimePos global en el store
-watch(() => store.mpvTimePos, (pos) => {
-  if (pos > 0 && isBgVideoLoading.value && !store.isVideoMode) {
-    console.log('[App MPV] Primer fotograma del background detectado (time-pos:', pos, '). Ocultando fallback.');
+// Detección reactiva y verificada del fotograma 1 del fondo (comprueba path real + time-pos > 0)
+watch([() => store.mpvTimePos, () => store.mpvActivePath], ([pos, activePath]) => {
+  if (pos > 0 && isBgVideoLoading.value && !store.isVideoMode && !renderVideoView.value) {
+    // Si MPV reportó una ruta activa, confirmar que realmente corresponde al video de fondo esperado
+    if (activePath && lastMpvBgPath && !pathsMatch(activePath, lastMpvBgPath)) {
+      return;
+    }
+    console.log('[App MPV] Primer fotograma del background confirmado (path:', activePath, 'time-pos:', pos, '). Ocultando fallback.');
+    hasCompletedFirstBgPlay = true;
     showStaticFallback.value = false;
     isBgVideoLoading.value = false;
     bgRetryCount.value = 0; // Resetear contador al reproducir exitosamente
@@ -519,61 +551,67 @@ const playBgVideoNative = async () => {
     return;
   }
 
-  if (bgVideoTimeout) {
-    clearTimeout(bgVideoTimeout);
-    bgVideoTimeout = null;
-  }
+  clearPendingBgTimers();
 
   const currentToken = ++bgLoadToken;
-  const mpvSessionToken = store.nextMpvSession();
   lastMpvBgPath = rawBgPath;
   showStaticFallback.value = true;
   isBgVideoLoading.value = false; // NO escuchar time-pos hasta que el reemplazo de archivo haya finalizado en MPV
 
   console.log('[App] Playing background video on libmpv:', rawBgPath);
   try {
-    await setProperty('pause', true).catch(() => {});
-    if (store.mpvSessionToken !== mpvSessionToken || store.isVideoMode) return;
-    await command('loadfile', [rawBgPath, 'replace']);
-    if (store.mpvSessionToken !== mpvSessionToken || store.isVideoMode) return;
-    await Promise.all([
-      setProperty('keep-open', 'yes'),
-      setProperty('loop-file', 'inf'),
-      setProperty('panscan', 1.0),
-      setProperty('pause', false)
-    ]);
+    const res = await mpvController.playBackground(rawBgPath, {
+      onBeforeLoad: () => {
+        store.mpvTimePos = 0; // Limpiar posición residual justo antes de reemplazar archivo en la cola
+      }
+    });
 
-    // Si durante el proceso asíncrono cambió el token o entramos en modo video, abortar
-    if (currentToken !== bgLoadToken || store.mpvSessionToken !== mpvSessionToken || store.isVideoMode || store.isModalOpen) return;
+    // Si durante el proceso serializado cambió el token o entramos en modo video/modal, abortar limpiamente
+    if (res?.aborted || currentToken !== bgLoadToken || store.isVideoMode || store.isModalOpen || renderVideoView.value) {
+      if (lastMpvBgPath === rawBgPath) {
+        lastMpvBgPath = '';
+      }
+      return;
+    }
 
     // AHORA que MPV cargó el nuevo archivo background.mp4 y lo despausó, activamos isBgVideoLoading
     // para escuchar ÚNICAMENTE los fotogramas del nuevo video.
     isBgVideoLoading.value = true;
     
-    // Watchdog de 1.8 segundos por si el nuevo video se cuelga
+    // Watchdog adaptativo: 4.5s en arranque en frío (tolera escaneo inicial de SmartScreen/Defender) y 2.5s en cargas posteriores
+    const timeoutMs = hasCompletedFirstBgPlay ? 2500 : 4500;
     bgVideoTimeout = setTimeout(() => {
-      if (isBgVideoLoading.value && currentToken === bgLoadToken) {
-        console.warn('[App MPV Watchdog] 1.8s timeout reached without time-pos progress.');
+      if (isBgVideoLoading.value && currentToken === bgLoadToken && !store.isVideoMode) {
+        console.warn(`[App MPV Watchdog] ${timeoutMs}ms timeout reached without time-pos progress.`);
         handleBgVideoFailure('watchdog_timeout');
       }
       bgVideoTimeout = null;
-    }, 1800);
+    }, timeoutMs);
   } catch (e) {
+    if (currentToken !== bgLoadToken || store.isVideoMode || store.isModalOpen) {
+      lastMpvBgPath = '';
+      return;
+    }
     console.error('[App] Failed to play bg video on libmpv:', e);
     handleBgVideoFailure('command_exception');
   }
 };
 
-const pauseInfoVideos = async () => {
-  if (bgVideoTimeout) {
-    clearTimeout(bgVideoTimeout);
-    bgVideoTimeout = null;
-  }
-  if (store.isMpvReady) {
-    await setProperty('pause', true).catch(() => {});
-  }
+const pauseInfoVideos = async ({ pauseMpv = true } = {}) => {
+  clearPendingBgTimers();
+  bgLoadToken++;
   lastMpvBgPath = ''; // Resetear guard para que al reanudar se recargue
+  isBgVideoLoading.value = false;
   isLandingReady.value = false;
+
+  if (store.isMpvReady) {
+    if (pauseMpv) {
+      await mpvController.pause({ invalidatePending: true });
+    } else {
+      // Al entrar en InactivityVideo, solo invalidamos cargas de fondo sin enviar pause(true) concurrente
+      mpvController.invalidate();
+    }
+  }
   
   if (landingVideo.value) {
     landingVideo.value.pause();
@@ -591,10 +629,17 @@ const pauseInfoVideos = async () => {
 };
 
 const resumeInfoVideos = (delayMs = 0) => {
+  if (resumeInfoTimer) {
+    clearTimeout(resumeInfoTimer);
+    resumeInfoTimer = null;
+  }
+
   const triggerPlay = () => {
     const shouldPlay = () => {
-      return !store.isModalOpen && !store.isVideoMode && shouldBePlaying.value;
+      return !store.isModalOpen && !store.isVideoMode && !renderVideoView.value && shouldBePlaying.value;
     };
+
+    if (!shouldPlay()) return;
 
     const playVideo = (videoRef, name, attempt = 1) => {
       const videoEl = videoRef.value;
@@ -642,7 +687,10 @@ const resumeInfoVideos = (delayMs = 0) => {
   };
 
   if (delayMs > 0) {
-    setTimeout(triggerPlay, delayMs);
+    resumeInfoTimer = setTimeout(() => {
+      resumeInfoTimer = null;
+      triggerPlay();
+    }, delayMs);
   } else {
     triggerPlay();
   }
@@ -770,25 +818,24 @@ watch(() => store.isLoading, async (loading) => {
 // 1. Gestión de Modales
 watch(() => store.isModalOpen, (isOpen) => {
   if (isOpen) {
-    pauseInfoVideos();
-    clearTimeout(inactivityTimer.value);
+    pauseInfoVideos({ pauseMpv: true });
     // Ocultar ventana de Garantía Perfecta si se abre un modal
     showWarrantyOverlay.value = false;
     // Desactivar AlwaysOnTop para permitir diálogos del sistema (selectores de archivos, etc)
     if (showAdminModal.value) tauriAPI.setAlwaysOnTop(false);
-    tauriAPI.setAppMode('modalOpen');
+    tauriAPI.setAppMode(showFirstStartModal.value ? 'firstStart' : 'modalOpen');
   } else {
-    // Si cerramos modal y no estamos en modo video, restaurar
+    tauriAPI.setAlwaysOnTop(true);
+    // Si cerramos el modal por transición a inactividad (close-all-modals), NO reactivar InfoView ni sobrescribir modo
     if (!store.isVideoMode) {
+      tauriAPI.setAppMode('infoView');
       nextTick(() => {
-        if (shouldBePlaying.value) {
+        if (!store.isVideoMode && !store.isModalOpen && shouldBePlaying.value) {
           resumeInfoVideos();
+          resetTimer();
         }
-        resetTimer();
       });
     }
-    tauriAPI.setAlwaysOnTop(true);
-    tauriAPI.setAppMode(store.isVideoMode ? 'inactivityVideo' : 'infoView');
   }
 });
 
@@ -796,7 +843,7 @@ const closeAllModals = () => {
   showPasswordModal.value = false;
   showAdminModal.value = false;
   showSpecsModal.value = false;
-  showFirstStartModal.value = false;
+  // FirstStartModal NO se cierra por inactividad hasta completar la configuración inicial
   showWarrantyOverlay.value = false;
 };
 
@@ -805,45 +852,45 @@ const onFirstStartCompleted = () => {
   resetTimer();
 };
 
-// 2. Gestión de Modo Video (Screensaver)
+// 2. Gestión de Modo Video (Screensaver) - Transición Determinista y Serializada
 watch(() => store.isVideoMode, (isVideo) => {
   tauriAPI.setAppMode(isVideo ? 'inactivityVideo' : 'infoView');
   if (isVideo) {
-    bgLoadToken++; // Invalidar cualquier carga en vuelo de background video
-    renderVideoView.value = true;
-    pauseInfoVideos();
-    // Ocultar la imagen estática para que los videos de inactividad (MPV detrás del WebView) sean visibles
-    showStaticFallback.value = false;
-    isBgVideoLoading.value = false;
-    // Ocultar ventana de Garantía Perfecta al entrar en inactividad
+    // Cancelar de inmediato cualquier temporizador o carga pendiente del fondo antes de montar VideoPlayer
+    clearPendingBgTimers();
+    bgLoadToken++;
+    videoModeEnteredAt = Date.now();
+    inactivityBgMismatchTicks = 0;
+
+    // Liberar landingVideo y anular cargas de fondo sin enviar pause(true) concurrente;
+    // VideoPlayer ejecutará playInactivityPlaylist() atómicamente sobre la misma cola mpvController.
+    pauseInfoVideos({ pauseMpv: false });
+
     showWarrantyOverlay.value = false;
-    // Acciones de Kiosko
+    isBgVideoLoading.value = false;
+    showStaticFallback.value = false;
+    renderVideoView.value = true;
+
+    // Acciones de Kiosko (no llamar restoreApp aquí: si venía minimizada, Rust ya la restauró)
     tauriAPI.setMaxBrightness();
-    
-    // Solo restaurar si no viene de un evento interno que ya lo hizo (como el de Rust)
-    if (!isInternalFocusHack.value) {
-      isInternalFocusHack.value = true;
-      tauriAPI.restoreApp().finally(() => {
-        setTimeout(() => { isInternalFocusHack.value = false; }, 2000);
-      });
-    }
   } else {
-    // Salir de modo video:
-    if (bgVideoTimeout) {
-      clearTimeout(bgVideoTimeout);
-      bgVideoTimeout = null;
-    }
-    lastMpvBgPath = ''; // Limpiar la ruta guardada para obligar a MPV a recargar background.mp4
+    // Salir de modo video: restaurar UI inmediatamente sobre imagen estática HD y luego recargar fondo en MPV
+    clearPendingBgTimers();
+    videoModeEnteredAt = 0;
+    inactivityBgMismatchTicks = 0;
+    lastMpvBgPath = '';
     showStaticFallback.value = true;
     renderVideoView.value = false;
-    nextTick(() => updateScale());
     isBgVideoLoading.value = false;
 
-    if (!store.isModalOpen) {
-      shouldBePlaying.value = true;
-      resumeInfoVideos();
-      resetTimer();
-    }
+    nextTick(() => {
+      updateScale();
+      if (!store.isModalOpen && !store.isVideoMode) {
+        shouldBePlaying.value = true;
+        resumeInfoVideos();
+        resetTimer();
+      }
+    });
   }
 });
 
@@ -1003,21 +1050,30 @@ watch(() => store.isModalOpen, (isOpen) => {
   }
 });
 
+const handleTouch = (e) => {
+  createTouchRipple(e);
+  resetTimer(e);
+};
+
 // App setup se inicializa en onMounted
 
 onMounted(async () => {
+  // Enviar primer latido inmediato para sincronizar el Heartbeat Watchdog desde el arranque/recarga
+  tauriAPI.sendHeartbeat();
   updateScale();
   window.addEventListener('resize', updateScale);
   
   // Iniciar inicialización de MPV en segundo plano en paralelo con specs para máxima velocidad
   const mpvInitPromise = window.__TAURI_INTERNALS__ ? initMpvGlobal() : Promise.resolve(false);
 
-  await store.loadSpecs();
+  // Carga rápida desde disco (<5ms); WMI y resolución de rutas continúan en segundo plano sin bloquear el arranque
+  await store.loadSpecs({ waitBackground: false });
 
-  // Si es el primer inicio, activar el modal e isModalOpen INMEDIATAMENTE sin esperar a MPV
+  // Si es el primer inicio, activar el modal e isModalOpen INMEDIATAMENTE sin esperar a MPV ni WMI
   if (!store.currentSpecs.firstStartCompleted) {
     showFirstStartModal.value = true;
     store.isModalOpen = true;
+    tauriAPI.setAppMode('firstStart');
   }
 
   if (window.__TAURI_INTERNALS__) {
@@ -1044,11 +1100,8 @@ onMounted(async () => {
   let videoModeStartTime = null;
   let lastDriftTime = Date.now();
   let lastRamRestartTime = 0;
-
-  const handleTouch = (e) => {
-    createTouchRipple(e);
-    resetTimer(e);
-  };
+  let lastRamTrimTime = 0;
+  let ramWatchdogTick = 0;
 
   window.addEventListener('mousemove', throttledResetTimer);
   window.addEventListener('keydown', resetTimer);
@@ -1083,10 +1136,6 @@ onMounted(async () => {
       shouldBePlaying.value = false;
       showStaticFallback.value = true; // Cubrir el fondo transparente para evitar flash negro al restaurar
       showWarrantyOverlay.value = false; // Cerrar overlay de garantía al ir a "Prueba esta PC"
-      if (inactivityTimer.value) {
-        clearTimeout(inactivityTimer.value);
-        inactivityTimer.value = null;
-      }
       pauseInfoVideos();
     });
 
@@ -1127,11 +1176,11 @@ onMounted(async () => {
     // 0. Enviar latido de responsabilidad al backend Rust
     tauriAPI.sendHeartbeat();
 
-    // 1. Detección de retorno de suspensión (time-drift > 15s)
+    // 1. Detección de retorno de suspensión (time-drift > 30s; omite si hay modal abierto para evitar falsos positivos NTP)
     const now = Date.now();
     const drift = now - lastDriftTime;
     
-    if (drift > 15000) {
+    if (drift > 30000 && !store.isModalOpen) {
       console.warn('[Watchdog] Wake-from-sleep detectado por salto de tiempo (drift: ' + drift + 'ms). Recargando aplicación...');
       safeReloadApp();
       return;
@@ -1139,15 +1188,62 @@ onMounted(async () => {
     lastDriftTime = now;
 
 
-    // 2. Verificar estado de reproducción de videos y sanidad visual de la UI
+    // 2. Verificar estado de reproducción de videos y coherencia real entre UI y archivo activo en MPV
     if (!store.isVideoMode && renderVideoView.value) {
       console.warn('[Watchdog] Desincronización detectada: renderVideoView estaba activo fuera de isVideoMode. Restaurando InfoView...');
       renderVideoView.value = false;
+      showStaticFallback.value = true;
       updateScale();
       if (!store.isModalOpen && shouldBePlaying.value) {
         resumeInfoVideos();
       }
     }
+
+    // Coherencia Modo Inactividad: si la UI está oculta pero MPV sigue atascado en background-*.mp4 tras >4s
+    if (
+      store.isVideoMode &&
+      store.isMpvReady &&
+      !store.isModalOpen &&
+      videoModeEnteredAt > 0 &&
+      (now - videoModeEnteredAt) > 4000
+    ) {
+      if (store.mpvActivePath && isBackgroundVideoPath(store.mpvActivePath)) {
+        inactivityBgMismatchTicks++;
+        if (inactivityBgMismatchTicks === 1) {
+          console.warn('[Watchdog Coherencia] UI en InactivityVideo pero MPV sigue en background. Forzando recarga de playlist promocional...');
+          videoPlayerRef.value?.forceRestartPlaylist?.();
+        } else {
+          console.error('[Watchdog Coherencia] MPV persistió en background durante InactivityVideo. Restaurando InfoView para no ocultar la UI.');
+          inactivityBgMismatchTicks = 0;
+          store.isVideoMode = false;
+          tauriAPI.notifyPlaylistFinished();
+        }
+      } else {
+        inactivityBgMismatchTicks = 0;
+      }
+    } else {
+      inactivityBgMismatchTicks = 0;
+    }
+
+    // Coherencia Modo InfoView: si estamos en InfoView visible pero MPV quedó pausado o en un video promocional
+    if (
+      !store.isVideoMode &&
+      !renderVideoView.value &&
+      !store.isModalOpen &&
+      !store.isLoading &&
+      shouldBePlaying.value &&
+      store.isMpvReady &&
+      !isBgVideoLoading.value &&
+      !isBgVideoFailed.value
+    ) {
+      const wrongMediaInInfo = store.mpvActivePath && !isBackgroundVideoPath(store.mpvActivePath);
+      if (store.mpvPaused || wrongMediaInInfo) {
+        console.warn('[Watchdog Coherencia] MPV en estado incorrecto durante InfoView (paused:', store.mpvPaused, 'path:', store.mpvActivePath, '). Recargando video de fondo...');
+        lastMpvBgPath = '';
+        playBgVideoNative();
+      }
+    }
+
     if (!store.isVideoMode && !renderVideoView.value && !store.isLoading && window.innerWidth >= 200 && window.innerHeight >= 200) {
       const containerEl = document.querySelector('.app-container');
       if (containerEl) {
@@ -1172,13 +1268,18 @@ onMounted(async () => {
       videoModeStartTime = null;
     }
 
-    // 4. Monitoreo y Guardia de Memoria RAM (cada 10s)
-    if (window.__TAURI_INTERNALS__) {
+    // 4. Monitoreo y Guardia de Memoria RAM (cada 30s — 1 de cada 3 ticks)
+    ramWatchdogTick++;
+    if (window.__TAURI_INTERNALS__ && (ramWatchdogTick % 3 === 0)) {
       tauriAPI.getMemoryStatus().then((mem) => {
         if (!mem) return;
         if (mem.is_low_memory) {
-          console.warn(`[RAM Watchdog] Alerta de memoria baja: ${mem.available_mb}MB disponibles (${mem.used_percent.toFixed(1)}% en uso). Ejecutando limpieza Working Set...`);
-          tauriAPI.trimMemory();
+          const nowTrim = Date.now();
+          if (nowTrim - lastRamTrimTime > 300000) { // Cooldown de 5 minutos para evitar paginación excesiva (thrashing) en equipos de 8GB
+            lastRamTrimTime = nowTrim;
+            console.warn(`[RAM Watchdog] Alerta de memoria baja: ${mem.available_mb}MB disponibles (${mem.used_percent.toFixed(1)}% en uso). Ejecutando limpieza Working Set...`);
+            tauriAPI.trimMemory();
+          }
         }
         if (mem.is_critical) {
           const nowMem = Date.now();
@@ -1213,15 +1314,15 @@ onUnmounted(() => {
   }
   
   if (watchdogInterval) clearInterval(watchdogInterval);
-  
-  clearTimeout(inactivityTimer.value);
-// Clean up shared timers
-if (timers.safety) { clearTimeout(timers.safety); timers.safety = null; }
-if (timers.overlay) { clearTimeout(timers.overlay); timers.overlay = null; }
-if (timers.rafWatchdog) {
-  timers.rafWatchdog.active = false;
-  if (timers.rafWatchdog.frameId) { cancelAnimationFrame(timers.rafWatchdog.frameId); timers.rafWatchdog.frameId = null; }
-}
+  clearPendingBgTimers();
+  mpvController.cleanup();
+  // Clean up shared timers
+  if (timers.safety) { clearTimeout(timers.safety); timers.safety = null; }
+  if (timers.overlay) { clearTimeout(timers.overlay); timers.overlay = null; }
+  if (timers.rafWatchdog) {
+    timers.rafWatchdog.active = false;
+    if (timers.rafWatchdog.frameId) { cancelAnimationFrame(timers.rafWatchdog.frameId); timers.rafWatchdog.frameId = null; }
+  }
 });
 </script>
 

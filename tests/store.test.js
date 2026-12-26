@@ -73,6 +73,10 @@ describe('Pruebas de Estado Global (specs.js)', () => {
     
     // Verificamos que los campos NO modificados siguen intactos (merge correcto)
     expect(store.currentSpecs.processor).toBe('Intel Core i7-13700H');
+
+    // Verificamos que una actualización parcial SIN 'store' conserva el tema retail actual
+    await store.saveCustom({ ram: '32GB DDR5' });
+    expect(store.theme).toBe('falabella');
   });
 
   it('debería evaluar isAsus como true si el modelo contiene la palabra asus (prioridad absoluta), pero false si no la contiene y es de otra marca', () => {

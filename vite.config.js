@@ -2,12 +2,21 @@ import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import { resolve } from 'path';
 
-export default defineConfig({
-  plugins: [vue()],
+export default defineConfig(({ mode }) => ({
+  plugins: [
+    vue({
+      template: {
+        transformAssetUrls: {
+          includeAbsolute: false,
+        },
+      },
+    }),
+  ],
   base: './',
   root: resolve(__dirname),
   esbuild: {
-    drop: ['console', 'debugger'],
+    // Mantener console.* para que tauri-plugin-log (attachConsole) capture errores y watchdogs en zenit.log
+    drop: ['debugger'],
   },
   build: {
     outDir: 'dist_app',
@@ -22,7 +31,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': resolve(__dirname, './src'),
-      '/assets': resolve(__dirname, './public/assets'),
+      ...(mode === 'test' ? { '/assets': resolve(__dirname, './public/assets') } : {}),
     },
   },
   server: {
@@ -41,4 +50,4 @@ export default defineConfig({
       }
     }
   },
-});
+}));

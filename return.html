@@ -35,54 +35,42 @@
     <style>
         @font-face {
             font-family: 'Outfit';
-            src: url('public/fonts/outfit-300.ttf') format('truetype'),
-                url('fonts/outfit-300.ttf') format('truetype'),
-                url('/fonts/outfit-300.ttf') format('truetype');
+            src: url('/fonts/outfit-300.ttf') format('truetype');
             font-weight: 300;
             font-style: normal;
         }
 
         @font-face {
             font-family: 'Outfit';
-            src: url('public/fonts/outfit-400.ttf') format('truetype'),
-                url('fonts/outfit-400.ttf') format('truetype'),
-                url('/fonts/outfit-400.ttf') format('truetype');
+            src: url('/fonts/outfit-400.ttf') format('truetype');
             font-weight: 400;
             font-style: normal;
         }
 
         @font-face {
             font-family: 'Outfit';
-            src: url('public/fonts/outfit-600.ttf') format('truetype'),
-                url('fonts/outfit-600.ttf') format('truetype'),
-                url('/fonts/outfit-600.ttf') format('truetype');
+            src: url('/fonts/outfit-600.ttf') format('truetype');
             font-weight: 600;
             font-style: normal;
         }
 
         @font-face {
             font-family: 'Outfit';
-            src: url('public/fonts/outfit-700.ttf') format('truetype'),
-                url('fonts/outfit-700.ttf') format('truetype'),
-                url('/fonts/outfit-700.ttf') format('truetype');
+            src: url('/fonts/outfit-700.ttf') format('truetype');
             font-weight: 700;
             font-style: normal;
         }
 
         @font-face {
             font-family: 'Antonio';
-            src: url('public/fonts/Antonio-Variable.ttf') format('truetype'),
-                url('fonts/Antonio-Variable.ttf') format('truetype'),
-                url('/fonts/Antonio-Variable.ttf') format('truetype');
+            src: url('/fonts/Antonio-Variable.ttf') format('truetype');
             font-weight: 400;
             font-style: normal;
         }
 
         @font-face {
             font-family: 'Antonio';
-            src: url('public/fonts/Antonio-Variable.ttf') format('truetype'),
-                url('fonts/Antonio-Variable.ttf') format('truetype'),
-                url('/fonts/Antonio-Variable.ttf') format('truetype');
+            src: url('/fonts/Antonio-Variable.ttf') format('truetype');
             font-weight: 700;
             font-style: normal;
         }
@@ -167,42 +155,65 @@
             box-shadow: 0 4px 4px rgba(0, 0, 0, 0.4);
             position: relative;
             z-index: 100;
-            will-change: transform, filter, opacity;
             transform: translateZ(0);
             overflow: hidden;
             clip-path: inset(0 round 16px);
             isolation: isolate;
         }
 
-        @keyframes rotate-border-transform {
-            from {
-                transform: translate(-50%, -50%) rotate(0deg);
+        /* Destello diagonal intermitente (solo transform/opacity, 0 FPS en reposo) */
+        .btn-sheen {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            z-index: 4;
+            background: linear-gradient(
+                115deg,
+                transparent 22%,
+                rgba(255, 255, 255, 0.35) 44%,
+                rgba(255, 255, 255, 0.68) 50%,
+                rgba(255, 255, 255, 0.35) 56%,
+                transparent 78%
+            );
+            transform: translate3d(-135%, 0, 0);
+            opacity: 0;
+        }
+
+        .btn-sheen.is-sheening {
+            will-change: transform, opacity;
+            animation: btn-sheen-sweep 0.85s cubic-bezier(0.25, 0.1, 0.25, 1) forwards;
+        }
+
+        @keyframes btn-sheen-sweep {
+            0% {
+                transform: translate3d(-135%, 0, 0);
+                opacity: 0;
             }
-            to {
-                transform: translate(-50%, -50%) rotate(360deg);
+            15% {
+                opacity: 1;
+            }
+            85% {
+                opacity: 1;
+            }
+            100% {
+                transform: translate3d(135%, 0, 0);
+                opacity: 0;
             }
         }
 
-        /* The rotating border beam (Optimized with GPU-accelerated transform rotation) */
+        /* Borde luminoso estático (evita re-composición continua a 120-240Hz en ventana transparente flotante) */
         .return-btn::before {
             content: '';
             position: absolute;
-            width: 200%;
-            height: auto;
-            aspect-ratio: 1 / 1;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%) rotate(0deg);
-            background: conic-gradient(
+            inset: 0;
+            background: linear-gradient(
+                        135deg,
                         #F0F0F0 0%,
-                        var(--primary) 10%,
-                        var(--secondary) 50%,
-                        var(--primary) 90%,
+                        var(--primary) 35%,
+                        var(--secondary) 65%,
                         #F0F0F0 100%);
-            animation: rotate-border-transform 4s linear infinite;
             pointer-events: none;
             z-index: 1;
-            will-change: transform;
         }
 
         /* The solid button background, inset by 2.5px to create a 0.3px overlap that masks the anti-aliasing seam */
@@ -215,6 +226,12 @@
             /* Mathematically concentric to the outer 16px radius (16 - 2.5) */
             pointer-events: none;
             z-index: 2;
+        }
+
+        .return-btn.is-active {
+            transform: translateZ(0) scale(0.94);
+            opacity: 0.7;
+            transition: transform 0.1s ease, opacity 0.1s ease;
         }
 
         /* NO HOVER EFFECTS */
@@ -261,6 +278,7 @@
 
 <body>
     <button id="restore-btn" class="return-btn">
+        <span id="btn-sheen" class="btn-sheen" aria-hidden="true"></span>
         <span class="btn-text">VER DETALLES</span>
         <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none"
             stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"
@@ -279,9 +297,52 @@
         import { listen } from '@tauri-apps/api/event';
 
         const btn = document.getElementById('restore-btn');
+        const sheenEl = document.getElementById('btn-sheen');
         const logoContainer = document.getElementById('brand-logo-container');
         const logoImg = document.getElementById('brand-logo-img');
         const validBrands = ['asus', 'hp', 'lenovo', 'acer', 'samsung', 'intel', 'amd', 'nvidia', 'snapdragon'];
+
+        // Scheduler de brillo diagonal: 0.85s cada 6s, 0 FPS en reposo y detenido cuando la ventana está oculta
+        let sheenInterval = null;
+        let sheenInitTimeout = null;
+
+        const stopSheen = () => {
+            if (sheenInitTimeout) {
+                clearTimeout(sheenInitTimeout);
+                sheenInitTimeout = null;
+            }
+            if (sheenInterval) {
+                clearInterval(sheenInterval);
+                sheenInterval = null;
+            }
+            if (sheenEl) sheenEl.classList.remove('is-sheening');
+        };
+
+        const triggerSheen = () => {
+            if (!sheenEl || document.hidden || document.body.style.visibility === 'hidden') {
+                return;
+            }
+            sheenEl.classList.remove('is-sheening');
+            void sheenEl.offsetWidth;
+            sheenEl.classList.add('is-sheening');
+        };
+
+        const startSheenLoop = () => {
+            stopSheen();
+            if (document.hidden || document.body.style.visibility === 'hidden') return;
+            // Primer destello breve al mostrarse el botón para captar la atención
+            sheenInitTimeout = setTimeout(() => {
+                sheenInitTimeout = null;
+                triggerSheen();
+            }, 1200);
+            sheenInterval = setInterval(triggerSheen, 6000);
+        };
+
+        if (sheenEl) {
+            sheenEl.addEventListener('animationend', () => {
+                sheenEl.classList.remove('is-sheening');
+            });
+        }
 
         if (logoImg) {
             logoImg.onerror = () => {
@@ -298,6 +359,8 @@
         // Función global para actualizar el contexto sin recargar la página
         window.setReturnContext = (store, brand) => {
             resetState();
+            document.body.style.visibility = 'visible';
+            startSheenLoop();
 
             // Si no se reciben parámetros explícitos, usar localStorage como fallback
             const effectiveStore = (store !== undefined && store !== null) ? store : (localStorage.getItem('zenit-theme') || 'none');
@@ -344,7 +407,12 @@
 
         // Reset state when window becomes hidden (e.g. app maximized)
         document.addEventListener('visibilitychange', () => {
-            if (document.hidden) resetState();
+            if (document.hidden) {
+                resetState();
+                stopSheen();
+            } else if (document.body.style.visibility !== 'hidden') {
+                startSheenLoop();
+            }
         });
 
         window.addEventListener('focus', resetState);
@@ -361,13 +429,19 @@
             }
         });
 
-        // Al presionar el botón (pointerdown), se activa visualmente e inicia la restauración inmediatamente
+        // Al presionar el botón (pointerdown), se oculta visualmente en 0ms y restaura Zenit de inmediato
         if (btn) {
             btn.addEventListener('pointerdown', async () => {
+                stopSheen();
+                btn.classList.add('is-active');
+                document.body.style.visibility = 'hidden';
                 try {
                     await invoke('restore_app');
                 } catch (err) {
                     console.error('Failed to restore app:', err);
+                    resetState();
+                    document.body.style.visibility = 'visible';
+                    startSheenLoop();
                 }
             });
         }

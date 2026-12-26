@@ -18,6 +18,7 @@ vi.mock('../src/api/tauriApi', () => ({
   tauriAPI: {
     getVideoPath: vi.fn().mockResolvedValue('C:\\Resources'),
     getSystemSpecs: vi.fn().mockResolvedValue({}),
+    notifyPlaylistFinished: vi.fn().mockResolvedValue(),
   }
 }));
 
@@ -93,5 +94,37 @@ describe('Pruebas del Reproductor de Video (VideoPlayer.vue)', () => {
     // Invocar pause
     await exposed.pause();
     expect(mocks.setPropertyMock).toHaveBeenCalledWith('pause', true);
+  });
+
+  it('debería mostrar el texto inferior centrado de salida de inactividad', () => {
+    const store = useSpecsStore();
+    store.isMpvReady = true;
+
+    const wrapper = mount(VideoPlayer, {
+      global: { stubs: { img: true, svg: true } }
+    });
+
+    const hint = wrapper.find('.inactivity-bottom-hint');
+    expect(hint.exists()).toBe(true);
+    expect(hint.text()).toBe('Toca una tecla o mueve el mouse para ver características');
+  });
+
+  it('debería activar el respaldo HTML5 <video> si libmpv no está disponible (ej. SmartScreen)', async () => {
+    const store = useSpecsStore();
+    store.isMpvReady = false;
+    store.currentSpecs.customVideoPaths = [
+      { name: 'Promo', path: 'C:\\Videos\\promo.mp4' }
+    ];
+
+    const wrapper = mount(VideoPlayer, {
+      global: { stubs: { img: true, svg: true } }
+    });
+
+    await new Promise(r => setTimeout(r, 50));
+
+    expect(wrapper.find('.video-container').classes()).toContain('is-html5-fallback');
+    const videoEl = wrapper.find('video.fallback-promo-video');
+    expect(videoEl.exists()).toBe(true);
+    expect(mocks.commandMock).not.toHaveBeenCalled();
   });
 });

@@ -22,7 +22,8 @@ const tauriMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/api/tauriApi', () => ({
-  tauriAPI: tauriMocks
+  tauriAPI: tauriMocks,
+  notify: vi.fn(),
 }));
 
 describe('Pruebas Automatizadas End-to-End (E2E Integration Suite)', () => {
